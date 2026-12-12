@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -17,7 +18,6 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 RAW_CHANNEL_ID = os.getenv("CHANNEL_ID", "@MelodyScript")
 CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/MelodyScript")
 RAW_OWNER_IDS = os.getenv("OWNER_IDS", "5573233402")
-# Render က RENDER_EXTERNAL_URL ကို အလိုအလျောက် ပေးပါတယ်
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 # ================================================
 
@@ -34,16 +34,56 @@ bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
 
 DOWNLOAD_DIR = "downloads"
 USERS_FILE = "verified_users.json"
-COOKIES_FILE = "cookies.txt"
+RUNTIME_COOKIES_FILE = "/tmp/yt_cookies.txt" if os.name != "nt" else "runtime_cookies.txt"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-
-COOKIES_ENV = os.getenv("COOKIES_TXT", "").strip()
-if COOKIES_ENV:
-    with open(COOKIES_FILE, "w", encoding="utf-8") as cf:
-        cf.write(COOKIES_ENV)
 
 users_lock = threading.Lock()
 user_links = {}
+
+
+def prepare_cookies_file() -> tuple[str | None, int, str]:
+    """Render Secret File (/etc/secrets/cookies.txt), local cookies.txt, သို့မဟုတ် COOKIES_TXT မှ ဖတ်မယ်"""
+    raw_content = ""
+    source = "None"
+
+    for path in ("/etc/secrets/cookies.txt", "cookies.txt"):
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                raw_content = f.read()
+            source = path
+            break
+
+    if not raw_content:
+        env_val = os.getenv("COOKIES_TXT", "").strip()
+        if env_val:
+            # Base64 နဲ့ ထည့်ထားရင် အလိုအလျောက် ပြန်ဖြည်မယ်
+            if "\t" not in env_val and "\n" not in env_val:
+                try:
+                    decoded = base64.b64decode(env_val).decode("utf-8", errors="ignore")
+                    if "\t" in decoded:
+                        env_val = decoded
+                except Exception:
+                    pass
+            raw_content = env_val.replace("\\n", "\n")
+            source = "ENV:COOKIES_TXT"
+
+    if not raw_content.strip():
+        return None, 0, "None"
+
+    # Valid Netscape cookie lines စစ်မယ်
+    valid_lines = [
+        line for line in raw_content.splitlines()
+        if line.strip() and (line.startswith("#HttpOnly_") or not line.startswith("#")) and "\t" in line
+    ]
+    if not valid_lines:
+        return None, 0, f"{source} (Format ပျက်နေသည်)"
+
+    with open(RUNTIME_COOKIES_FILE, "w", encoding="utf-8", newline="\n") as out:
+        out.write("# Netscape HTTP Cookie File\n")
+        for line in valid_lines:
+            out.write(line.strip() + "\n")
+
+    return RUNTIME_COOKIES_FILE, len(valid_lines), source
 
 
 def load_verified_users() -> set:
@@ -136,18 +176,20 @@ def send_stats(message):
     if message.from_user.id not in OWNER_IDS:
         return
     mode_str = "Webhook (No 409)" if RENDER_URL else "Local Polling"
-    has_ffmpeg = "✅ ရှိပါတယ်" if shutil.which("ffmpeg") else "❌ မရှိသေးပါ"
-    has_deno = "✅ ရှိပါတယ်" if shutil.which("deno") else "❌ မရှိသေးပါ"
-    has_cookies = "✅ ရှိပါတယ်" if os.path.exists(COOKIES_FILE) else "❌ မရှိသေးပါ"
+    has_ffmpeg = "✅" if shutil.which("ffmpeg") else "❌"
+    has_deno = "✅" if shutil.which("deno") else "❌"
+    cookie_path, cookie_count, cookie_src = prepare_cookies_file()
+    cookie_status = f"✅ ({cookie_count} lines / {cookie_src})" if cookie_path else f"❌ ({cookie_src})"
+    ytdlp_ver = getattr(yt_dlp.version, "__version__", "unknown")
+
     bot.reply_to(
         message,
-        f"📊 **Bot Status**\n"
-        f"• Mode: `{mode_str}`\n"
-        f"• အတည်ပြုပြီး User: **{len(verified_users)} ဦး**\n"
-        f"• FFmpeg: {has_ffmpeg}\n"
-        f"• Deno (YouTube JS): {has_deno}\n"
-        f"• YouTube Cookies: {has_cookies}",
-        parse_mode="Markdown",
+        f"📊 Bot Status\n"
+        f"• Mode: {mode_str}\n"
+        f"• yt-dlp: {ytdlp_ver}\n"
+        f"• Users: {len(verified_users)} ဦး\n"
+        f"• FFmpeg: {has_ffmpeg} | Deno: {has_deno}\n"
+        f"• Cookies: {cookie_status}",
     )
 
 
@@ -267,8 +309,7 @@ def handle_callbacks(call):
         ).start()
 
 
-def build_ydl_opts(outtmpl: str, mode: str, quality: str, has_ffmpeg: bool, client_mode: str = "default") -> dict:
-    # User-Agent ကို အတင်းမပြောင်းဘဲ yt-dlp ရဲ့ Default Header အတိုင်း သုံးမှ Player Response မှန်ကန်ပါမယ်
+def build_ydl_opts(outtmpl: str, mode: str, quality: str, has_ffmpeg: bool, cookie_path: str | None, clients: list | None) -> dict:
     opts = {
         "outtmpl": outtmpl,
         "noplaylist": True,
@@ -277,16 +318,11 @@ def build_ydl_opts(outtmpl: str, mode: str, quality: str, has_ffmpeg: bool, clie
         "geo_bypass": True,
     }
 
-    has_cookies = os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0
-    if has_cookies:
-        opts["cookiefile"] = COOKIES_FILE
+    if cookie_path:
+        opts["cookiefile"] = cookie_path
 
-    if client_mode == "android":
-        opts["extractor_args"] = {
-            "youtube": {
-                "player_client": ["android", "web_safari"],
-            }
-        }
+    if clients:
+        opts["extractor_args"] = {"youtube": {"player_client": clients}}
 
     if mode == "mp3":
         if has_ffmpeg:
@@ -327,16 +363,29 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
     file_prefix = f"{chat_id}_{link_id}_{uuid.uuid4().hex[:6]}_"
     outtmpl = os.path.join(DOWNLOAD_DIR, f"{file_prefix}%(id)s.%(ext)s")
     has_ffmpeg = shutil.which("ffmpeg") is not None
+    cookie_path, cookie_count, _ = prepare_cookies_file()
+
+    # Cookies ရှိရင် android မသုံးဘဲ web/safari client သုံးမယ်
+    if cookie_path:
+        strategies = [
+            ("default+cookies", None),
+            ("safari+cookies", ["web_safari", "web_embedded", "-tv_downgraded"]),
+        ]
+    else:
+        strategies = [
+            ("default", None),
+            ("tv_embedded", ["tv_embedded", "web_embedded"]),
+        ]
 
     info = None
     file_path = None
-    last_error = None
+    attempt_errors = []
 
     try:
-        for client_mode in ("default", "android"):
+        for label, clients in strategies:
             try:
                 cleanup_temp_files(file_prefix)
-                ydl_opts = build_ydl_opts(outtmpl, mode, quality, has_ffmpeg, client_mode=client_mode)
+                ydl_opts = build_ydl_opts(outtmpl, mode, quality, has_ffmpeg, cookie_path, clients)
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url, download=True)
                     downloads = info.get("requested_downloads")
@@ -352,25 +401,27 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
                             break
 
                 if file_path and os.path.exists(file_path):
-                    last_error = None
+                    attempt_errors.clear()
                     break
             except Exception as e:
-                last_error = e
-                print(f"[Download Attempt mode={client_mode} Error]: {e}")
+                err_short = str(e).splitlines()[0][:180]
+                attempt_errors.append(f"[{label}] {err_short}")
+                print(f"[Download Attempt {label} Error]: {e}")
 
-        if last_error or not file_path or not os.path.exists(file_path):
-            err_str = str(last_error) if last_error else "File not found"
-            err_lower = err_str.lower()
+        if attempt_errors or not file_path or not os.path.exists(file_path):
+            combined = "\n".join(attempt_errors)
+            combined_lower = combined.lower()
 
-            if "sign in to confirm" in err_lower or "not a bot" in err_lower or "cookies" in err_lower:
+            if "sign in to confirm" in combined_lower or "not a bot" in combined_lower:
                 msg = (
                     "❌ YouTube က Cloud Server IP ကို Bot စစ်နေလို့ ဒေါင်းမရဖြစ်နေပါတယ်။\n"
-                    "👉 Render Environment Variables ထဲမှာ COOKIES_TXT ထည့်ပေးလိုက်ရင် ချက်ချင်းရပါမယ်။"
+                    "👉 Render → Environment → Secret Files မှာ cookies.txt ထည့်ပေးဖို့ လိုပါတယ်။"
                 )
             else:
                 msg = "❌ ဒေါင်းလုဒ်ဆွဲမရပါ။ Link မှားနေတာ သို့မဟုတ် Private Video ဖြစ်နေနိုင်ပါတယ်။"
-                if user_id in OWNER_IDS:
-                    msg += f"\n\n🛠 Owner Debug:\n{err_str[:250]}"
+
+            if user_id in OWNER_IDS:
+                msg += f"\n\n🛠 Owner Debug (Cookies={cookie_count}):\n{combined[:350]}"
 
             bot.edit_message_text(msg, chat_id, msg_id, disable_web_page_preview=True)
             return
@@ -416,7 +467,6 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
         cleanup_temp_files(file_prefix)
 
 
-# --- Render Webhook + Health Check Server ---
 class BotHTTPHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -463,12 +513,10 @@ def register_webhook():
 if __name__ == "__main__":
     port = int(os.getenv("PORT", 8080))
     if RENDER_URL:
-        # Render ပေါ်မှာ Webhook Mode နဲ့ Run မယ် (Error 409 လုံးဝမတက်တော့ပါ)
         threading.Thread(target=register_webhook, daemon=True).start()
         print(f"🚀 Webhook Server စတင်နေပါပြီ (Port {port})...")
         ThreadingHTTPServer(("0.0.0.0", port), BotHTTPHandler).serve_forever()
     else:
-        # ကိုယ့်ကွန်ပျူတာမှာ စမ်းရင် Polling Mode နဲ့ Run မယ်
         bot.remove_webhook()
         print("💻 Local Polling Mode စတင်နေပါပြီ...")
         bot.infinity_polling(skip_pending=True)
