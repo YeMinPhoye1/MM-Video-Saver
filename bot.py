@@ -13,7 +13,7 @@ from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 import yt_dlp
 
 # ================= Setting များ =================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9164621466:AAEDCjTtUFShapXYkH7mhfwoeslXOK9dNR0")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 RAW_CHANNEL_ID = os.getenv("CHANNEL_ID", "@MelodyScript")
 CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/MelodyScript")
 RAW_OWNER_IDS = os.getenv("OWNER_IDS", "5573233402")
