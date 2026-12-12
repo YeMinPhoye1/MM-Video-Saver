@@ -1,22 +1,28 @@
 import base64
+from contextlib import ExitStack
 import hashlib
+import html
 import json
 import os
+import re
 import shutil
+import subprocess
 import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import requests
 import telebot
 from telebot.apihelper import ApiTelegramException
-from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
+from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 import yt_dlp
 
 # ================= Setting များ =================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9164621466:AAEDCjTtUFShapXYkH7mhfwoeslXOK9dNR0")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 RAW_CHANNEL_ID = os.getenv("CHANNEL_ID", "@MelodyScript")
 CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/MelodyScript")
 RAW_OWNER_IDS = os.getenv("OWNER_IDS", "5573233402")
@@ -39,8 +45,52 @@ DOWNLOAD_DIR = "downloads"
 USERS_FILE = "verified_users.json"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    )
+}
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
+
 users_lock = threading.Lock()
 user_links = {}
+
+
+def is_youtube_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+        return any(
+            host == d or host.endswith("." + d)
+            for d in ("youtube.com", "youtu.be", "youtube-nocookie.com")
+        )
+    except Exception:
+        return False
+
+
+def is_tiktok_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+        return host == "tiktok.com" or host.endswith(".tiktok.com")
+    except Exception:
+        return False
+
+
+def is_direct_image_url(url: str) -> bool:
+    try:
+        path = (urlparse(url).path or "").lower()
+        return path.endswith(IMAGE_EXTS)
+    except Exception:
+        return False
+
+
+def extract_youtube_id(url: str) -> str | None:
+    match = re.search(
+        r"(?:youtu\.be/|youtube\.com/(?:watch\?.*v=|shorts/|embed/|live/))([A-Za-z0-9_-]{11})",
+        url,
+    )
+    return match.group(1) if match else None
 
 
 class YtdlpLogger:
@@ -167,6 +217,9 @@ def build_main_menu(link_id: str) -> InlineKeyboardMarkup:
         InlineKeyboardButton("🎬 Video (MP4)", callback_data=f"menu|video|{link_id}"),
         InlineKeyboardButton("🎵 Music (MP3)", callback_data=f"menu|mp3|{link_id}"),
     )
+    markup.add(
+        InlineKeyboardButton("🖼 Photo / Thumbnail", callback_data=f"dl|photo|best|{link_id}")
+    )
     return markup
 
 
@@ -205,9 +258,10 @@ def send_stats(message):
     mode_str = "Webhook (No 409)" if RENDER_URL else "Local Polling"
     has_ffmpeg = "✅" if shutil.which("ffmpeg") else "❌"
     has_deno = "✅" if shutil.which("deno") else "❌"
+    has_gdl = "✅" if shutil.which("gallery-dl") else "❌"
     cookie_lines, cookie_src = load_cookie_lines()
     cookie_status = f"✅ ({len(cookie_lines)} lines / {cookie_src})" if cookie_lines else f"❌ ({cookie_src})"
-    proxy_status = "✅" if PROXY_URL else "❌"
+    proxy_status = "✅ (YouTube Only)" if PROXY_URL else "❌"
     ytdlp_ver = getattr(yt_dlp.version, "__version__", "unknown")
 
     bot.reply_to(
@@ -216,7 +270,8 @@ def send_stats(message):
         f"• Mode: {mode_str}\n"
         f"• yt-dlp: {ytdlp_ver}\n"
         f"• Users: {len(verified_users)} ဦး\n"
-        f"• FFmpeg: {has_ffmpeg} | Deno: {has_deno} | Proxy: {proxy_status}\n"
+        f"• FFmpeg: {has_ffmpeg} | Deno: {has_deno} | gallery-dl: {has_gdl}\n"
+        f"• Proxy: {proxy_status}\n"
         f"• Cookies: {cookie_status}",
     )
 
@@ -228,7 +283,6 @@ def yt_diagnostic(message):
     status_msg = bot.reply_to(message, "🔍 YouTube ချိတ်ဆက်မှုကို စစ်ဆေးနေပါတယ်...")
 
     def run_check():
-        # 1. Direct HTTP Status Check
         http_status = ""
         try:
             req = urllib.request.Request(
@@ -242,7 +296,6 @@ def yt_diagnostic(message):
         except Exception as e:
             http_status = f"Net Error: {str(e)[:80]}"
 
-        # 2. yt-dlp Extract Check with full warnings
         cookie_lines, cookie_src = load_cookie_lines()
         tmp_cookie = os.path.join(DOWNLOAD_DIR, f"diag_{uuid.uuid4().hex[:6]}_cookies.txt")
         cookie_path = write_temp_cookie_file(tmp_cookie, cookie_lines)
@@ -279,6 +332,7 @@ def yt_diagnostic(message):
             f"🧪 YouTube Diagnostic\n"
             f"• yt-dlp: {ytdlp_ver} | Deno: {has_deno}\n"
             f"• Cookies: {len(cookie_lines)} ({cookie_src})\n"
+            f"• Proxy: {'✅ YouTube Only' if PROXY_URL else '❌ None'}\n"
             f"• Direct HTTP: {http_status}\n"
             f"• Extract: {ydl_result}\n\n"
             f"⚠️ Warnings:\n{warn_text[:600]}"
@@ -295,9 +349,9 @@ def send_welcome(message):
         return
 
     welcome_text = (
-        "မင်္ဂလာပါ! 🎬🎵 All-in-One Downloader Bot မှ ကြိုဆိုပါတယ်။\n\n"
-        "TikTok, Facebook, Instagram Reels နဲ့ YouTube Link တွေကို ပို့လိုက်ပါ။\n"
-        "ကြိုက်ရာ **Video Quality** နဲ့ **Music Quality** ရွေးဒေါင်းနိုင်ပါတယ်။"
+        "မင်္ဂလာပါ! 🎬🎵🖼 All-in-One Downloader Bot မှ ကြိုဆိုပါတယ်။\n\n"
+        "TikTok, Facebook, Instagram, Pinterest, X နဲ့ YouTube Link တွေကို ပို့လိုက်ပါ။\n"
+        "**Video (MP4)**, **Music (MP3)** နဲ့ **Photo / Slideshow / Thumbnail** တွေကို ကြိုက်ရာ ရွေးဒေါင်းနိုင်ပါတယ်။"
     )
     bot.reply_to(message, welcome_text, parse_mode="Markdown")
 
@@ -310,7 +364,17 @@ def handle_link(message):
 
     url = message.text.strip() if message.text else ""
     if not url.startswith(("http://", "https://")):
-        bot.reply_to(message, "⚠️ မှန်ကန်တဲ့ Video Link (https://...) ပို့ပေးပါ။")
+        bot.reply_to(message, "⚠️ မှန်ကန်တဲ့ Video သို့မဟုတ် Photo Link (https://...) ပို့ပေးပါ။")
+        return
+
+    # Direct image link (.jpg, .png, .webp, .gif) ဆိုရင် ခလုတ်မမေးဘဲ တန်းဒေါင်းပေးမယ်
+    if is_direct_image_url(url):
+        status_msg = bot.reply_to(message, "⏳ ပုံကို ဒေါင်းလုဒ်ဆွဲနေပါတယ်... ခဏစောင့်ပါ။")
+        threading.Thread(
+            target=download_and_send_photos,
+            args=(message.chat.id, message.from_user.id, status_msg.message_id, url),
+            daemon=True,
+        ).start()
         return
 
     if len(user_links) >= 500:
@@ -337,7 +401,7 @@ def handle_callbacks(call):
             bot.answer_callback_query(call.id, "✅ အတည်ပြုပြီးပါပြီ!")
             bot.edit_message_text(
                 "✅ အကောင့်ကို မှတ်ထားပြီးပါပြီ! နောက်တစ်ခါ ထပ် Join စရာမလိုတော့ပါဘူး။\n\n"
-                "အခု Video Link တစ်ခုခု ပို့ပြီး စတင်ဒေါင်းနိုင်ပါပြီ။",
+                "အခု Video သို့မဟုတ် Photo Link တစ်ခုခု ပို့ပြီး စတင်ဒေါင်းနိုင်ပါပြီ။",
                 chat_id,
                 msg_id,
             )
@@ -394,6 +458,16 @@ def handle_callbacks(call):
             return
 
         bot.answer_callback_query(call.id)
+
+        if mode == "photo":
+            bot.edit_message_text("⏳ ပုံကို ဒေါင်းလုဒ်ဆွဲနေပါတယ်... ခဏစောင့်ပါ။", chat_id, msg_id)
+            threading.Thread(
+                target=download_and_send_photos,
+                args=(chat_id, user_id, msg_id, url),
+                daemon=True,
+            ).start()
+            return
+
         label = f"MP3 ({quality}kbps)" if mode == "mp3" else f"Video ({quality}p)"
         bot.edit_message_text(f"⏳ {label} ကို ဒေါင်းလုဒ်ဆွဲနေပါတယ်... ခဏစောင့်ပါ။", chat_id, msg_id)
 
@@ -404,6 +478,235 @@ def handle_callbacks(call):
         ).start()
 
 
+# ================= Photo Download စနစ် (Proxy Data လုံးဝမသုံးပါ) =================
+def download_image_file(img_url: str, dest_base: str) -> str | None:
+    try:
+        with requests.get(img_url, headers=BROWSER_HEADERS, timeout=15, stream=True, allow_redirects=True) as resp:
+            if resp.status_code != 200:
+                return None
+            ctype = resp.headers.get("Content-Type", "").lower().split(";")[0].strip()
+            ext_map = {
+                "image/jpeg": ".jpg",
+                "image/jpg": ".jpg",
+                "image/png": ".png",
+                "image/webp": ".webp",
+                "image/gif": ".gif",
+            }
+            ext = ext_map.get(ctype)
+            if not ext:
+                if ctype.startswith("image/"):
+                    ext = ".jpg"
+                elif is_direct_image_url(img_url):
+                    ext = os.path.splitext(urlparse(img_url).path)[1].lower() or ".jpg"
+                else:
+                    return None
+
+            out_path = dest_base + ext
+            total = 0
+            max_bytes = 15 * 1024 * 1024  # 15MB limit
+            with open(out_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        f.close()
+                        os.remove(out_path)
+                        return None
+                    f.write(chunk)
+
+            if os.path.getsize(out_path) < 1024:
+                os.remove(out_path)
+                return None
+            return out_path
+    except Exception:
+        return None
+
+
+def extract_og_image(url: str) -> str | None:
+    try:
+        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=12, allow_redirects=True)
+        if resp.status_code != 200 or "text/html" not in resp.headers.get("Content-Type", "").lower():
+            return None
+        page = resp.text[:300000]
+        patterns = [
+            r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
+            r'<meta[^>]+name=["\']twitter:image["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']twitter:image["\']',
+        ]
+        for pat in patterns:
+            m = re.search(pat, page, re.IGNORECASE)
+            if m:
+                img_url = html.unescape(m.group(1).strip())
+                if img_url.startswith(("http://", "https://")):
+                    return img_url
+    except Exception:
+        pass
+    return None
+
+
+def send_single_image(chat_id: int, file_path: str, caption: str | None = None):
+    size_mb = os.path.getsize(file_path) / (1024 * 1024)
+    is_gif = file_path.lower().endswith(".gif")
+
+    with open(file_path, "rb") as f:
+        if is_gif:
+            try:
+                bot.send_animation(chat_id, f, caption=caption)
+                return
+            except ApiTelegramException:
+                f.seek(0)
+                bot.send_document(chat_id, f, caption=caption)
+                return
+
+        if size_mb <= 9.5:
+            try:
+                bot.send_photo(chat_id, f, caption=caption)
+                return
+            except ApiTelegramException:
+                f.seek(0)
+        bot.send_document(chat_id, f, caption=caption)
+
+
+def download_and_send_photos(chat_id: int, user_id: int, msg_id: int, url: str):
+    photo_dir = os.path.join(DOWNLOAD_DIR, f"photo_{chat_id}_{uuid.uuid4().hex[:6]}")
+    os.makedirs(photo_dir, exist_ok=True)
+    image_files = []
+    debug_notes = []
+
+    try:
+        # 1. YouTube HD Thumbnail (Proxy မသုံးဘဲ i.ytimg.com ကနေ တိုက်ရိုက်ယူမယ်)
+        if is_youtube_url(url):
+            yt_id = extract_youtube_id(url)
+            if yt_id:
+                for quality_name in ("maxresdefault", "sddefault", "hqdefault"):
+                    thumb_url = f"https://i.ytimg.com/vi/{yt_id}/{quality_name}.jpg"
+                    saved = download_image_file(thumb_url, os.path.join(photo_dir, "01_yt_thumb"))
+                    if saved:
+                        image_files.append(saved)
+                        break
+
+        # 2. Direct Image URL စစ်မယ်
+        if not image_files:
+            saved = download_image_file(url, os.path.join(photo_dir, "01_direct"))
+            if saved:
+                image_files.append(saved)
+
+        # 3. TikTok Photo Slideshow / Cover (Proxy မသုံးပါ)
+        if not image_files and is_tiktok_url(url):
+            try:
+                r = requests.get("https://www.tikwm.com/api/", params={"url": url}, headers=BROWSER_HEADERS, timeout=15)
+                data = r.json().get("data") or {}
+                images = data.get("images") or []
+                if images:
+                    for idx, img_u in enumerate(images[:10], start=1):
+                        saved = download_image_file(img_u, os.path.join(photo_dir, f"{idx:02d}_tt"))
+                        if saved:
+                            image_files.append(saved)
+                else:
+                    cover = data.get("origin_cover") or data.get("cover")
+                    if cover:
+                        saved = download_image_file(cover, os.path.join(photo_dir, "01_tt_cover"))
+                        if saved:
+                            image_files.append(saved)
+            except Exception as e:
+                debug_notes.append(f"tikwm: {str(e)[:80]}")
+
+        # 4. gallery-dl (Pinterest, Instagram, X/Twitter, Reddit, Facebook စသည် — Proxy မသုံးပါ)
+        if not image_files and not is_youtube_url(url) and shutil.which("gallery-dl"):
+            try:
+                res = subprocess.run(
+                    [
+                        "gallery-dl",
+                        "-q",
+                        "--range",
+                        "1-10",
+                        "--filesize-max",
+                        "15m",
+                        "--filter",
+                        "not extension or extension.lower() in ('jpg', 'jpeg', 'png', 'webp', 'gif')",
+                        "-D",
+                        photo_dir,
+                        url,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=40,
+                )
+                found = sorted(
+                    os.path.join(photo_dir, fn)
+                    for fn in os.listdir(photo_dir)
+                    if fn.lower().endswith(IMAGE_EXTS) and os.path.getsize(os.path.join(photo_dir, fn)) > 1024
+                )
+                image_files.extend(found[:10])
+                if not image_files and res.stderr:
+                    debug_notes.append(f"gdl: {res.stderr.strip()[:120]}")
+            except Exception as e:
+                debug_notes.append(f"gdl_err: {str(e)[:80]}")
+
+        # 5. yt-dlp Thumbnail Fallback (Non-YouTube — Proxy မသုံးပါ)
+        if not image_files and not is_youtube_url(url):
+            try:
+                opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                    thumb = info.get("thumbnail")
+                    if thumb:
+                        saved = download_image_file(thumb, os.path.join(photo_dir, "01_thumb"))
+                        if saved:
+                            image_files.append(saved)
+            except Exception as e:
+                debug_notes.append(f"ytdlp_thumb: {str(e)[:80]}")
+
+        # 6. Webpage og:image Fallback
+        if not image_files:
+            og_img = extract_og_image(url)
+            if og_img:
+                saved = download_image_file(og_img, os.path.join(photo_dir, "01_og"))
+                if saved:
+                    image_files.append(saved)
+
+        if not image_files:
+            msg = "❌ ဒီ Link ထဲမှာ ဒေါင်းလို့ရမယ့် ပုံရှာမတွေ့ပါ (Private Post ဖြစ်နေနိုင်ပါတယ်)။"
+            if user_id in OWNER_IDS and debug_notes:
+                msg += "\n\n🛠 Owner Debug:\n" + "\n".join(debug_notes[:3])
+            bot.edit_message_text(msg, chat_id, msg_id, disable_web_page_preview=True)
+            return
+
+        bot.edit_message_text(f"📤 ပုံ {len(image_files)} ပုံ ပို့နေပါတယ်...", chat_id, msg_id)
+
+        static_photos = [p for p in image_files if not p.lower().endswith(".gif") and os.path.getsize(p) <= 9.5 * 1024 * 1024]
+        other_files = [p for p in image_files if p not in static_photos]
+
+        if len(static_photos) >= 2:
+            try:
+                with ExitStack() as stack:
+                    media = []
+                    for idx, path in enumerate(static_photos[:10]):
+                        fh = stack.enter_context(open(path, "rb"))
+                        cap = f"🖼 စုစုပေါင်း {len(static_photos)} ပုံ ဒေါင်းလုဒ်ပြီးပါပြီ။" if idx == 0 else None
+                        media.append(InputMediaPhoto(fh, caption=cap))
+                    bot.send_media_group(chat_id, media)
+            except ApiTelegramException:
+                for idx, path in enumerate(static_photos[:10]):
+                    send_single_image(chat_id, path, caption="🖼 ပုံဒေါင်းလုဒ်ပြီးပါပြီ။" if idx == 0 else None)
+        elif len(static_photos) == 1:
+            send_single_image(chat_id, static_photos[0], caption="🖼 ပုံဒေါင်းလုဒ်ပြီးပါပြီ။")
+
+        for path in other_files:
+            send_single_image(chat_id, path, caption="🖼 ပုံဒေါင်းလုဒ်ပြီးပါပြီ။")
+
+        bot.delete_message(chat_id, msg_id)
+
+    except Exception as e:
+        print(f"[Photo Download Error]: {e}")
+        bot.edit_message_text("❌ ပုံပို့ရာတွင် အမှားဖြစ်သွားပါတယ်။ ပြန်စမ်းကြည့်ပါ။", chat_id, msg_id)
+    finally:
+        shutil.rmtree(photo_dir, ignore_errors=True)
+
+
+# ================= Video / MP3 Download စနစ် =================
 def build_ydl_opts(
     outtmpl: str,
     mode: str,
@@ -412,6 +715,7 @@ def build_ydl_opts(
     cookie_path: str | None,
     clients: list | None,
     logger: YtdlpLogger,
+    use_proxy: bool = False,
 ) -> dict:
     opts = {
         "outtmpl": outtmpl,
@@ -426,7 +730,8 @@ def build_ydl_opts(
     if cookie_path:
         opts["cookiefile"] = cookie_path
 
-    if PROXY_URL:
+    # YouTube Link တွေတစ်ခုတည်းပဲ Proxy ဖြတ်မယ်
+    if use_proxy and PROXY_URL:
         opts["proxy"] = PROXY_URL
 
     if clients:
@@ -471,14 +776,20 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
     file_prefix = f"{chat_id}_{link_id}_{uuid.uuid4().hex[:6]}_"
     outtmpl = os.path.join(DOWNLOAD_DIR, f"{file_prefix}%(id)s.%(ext)s")
     has_ffmpeg = shutil.which("ffmpeg") is not None
-    cookie_lines, _ = load_cookie_lines()
+    is_yt = is_youtube_url(url)
 
+    cookie_lines = []
     strategies = []
-    if cookie_lines:
-        strategies.append(("web+cookies", True, None))
-        strategies.append(("mweb+cookies", True, ["mweb", "web"]))
-    # Cookies မပါဘဲ android_vr client နဲ့ပါ Fallback စမ်းမယ်
-    strategies.append(("android_vr", False, ["android_vr", "web"]))
+
+    if is_yt:
+        cookie_lines, _ = load_cookie_lines()
+        if cookie_lines:
+            strategies.append(("yt:web+cookies", True, None, True))
+            strategies.append(("yt:mweb+cookies", True, ["mweb", "web"], True))
+        strategies.append(("yt:android_vr", False, ["android_vr", "web"], True))
+    else:
+        # TikTok / Facebook / Instagram စတဲ့ Non-YouTube Link တွေကို Proxy မသုံးဘဲ တိုက်ရိုက်ဒေါင်းမယ်
+        strategies.append(("direct", False, None, False))
 
     info = None
     file_path = None
@@ -486,7 +797,7 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
     all_warnings = []
 
     try:
-        for label, use_cookies, clients in strategies:
+        for label, use_cookies, clients, use_proxy in strategies:
             logger = YtdlpLogger()
             try:
                 cleanup_temp_files(file_prefix)
@@ -497,7 +808,16 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
                         cookie_lines,
                     )
 
-                ydl_opts = build_ydl_opts(outtmpl, mode, quality, has_ffmpeg, cookie_path, clients, logger)
+                ydl_opts = build_ydl_opts(
+                    outtmpl,
+                    mode,
+                    quality,
+                    has_ffmpeg,
+                    cookie_path,
+                    clients,
+                    logger,
+                    use_proxy=use_proxy,
+                )
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url, download=True)
                     downloads = info.get("requested_downloads")
@@ -531,15 +851,15 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
             combined_lower = combined.lower()
 
             if "429" in combined_lower or "too many requests" in combined_lower:
-                msg = "❌ YouTube က လက်ရှိ Server IP ကို ခဏကန့်သတ်ထားပါတယ် (HTTP 429)။"
+                msg = "❌ YouTube က လက်ရှိ IP ကို ခဏကန့်သတ်ထားပါတယ် (HTTP 429)။ Proxy IP နောက်တစ်ခု ပြောင်းစမ်းကြည့်ပါ။"
             elif "sign in to confirm" in combined_lower or "not a bot" in combined_lower:
-                msg = "❌ YouTube က Server IP ကို Bot စစ်နေလို့ ဒေါင်းမရဖြစ်နေပါတယ်။ Cookies အသစ်လဲပေးဖို့ လိုပါတယ်။"
+                msg = "❌ YouTube က Bot စစ်နေလို့ ဒေါင်းမရဖြစ်နေပါတယ်။ Cookies အသစ်လဲပေးဖို့ လိုပါတယ်။"
             else:
                 msg = "❌ ဒေါင်းလုဒ်ဆွဲမရပါ။ Link မှားနေတာ သို့မဟုတ် Private Video ဖြစ်နေနိုင်ပါတယ်။"
 
             if user_id in OWNER_IDS:
                 warn_block = "\n".join(all_warnings[:3]) if all_warnings else "None"
-                msg += f"\n\n🛠 Owner Debug (Cookies={len(cookie_lines)}):\n"
+                msg += f"\n\n🛠 Owner Debug (YT={is_yt}, Cookies={len(cookie_lines)}):\n"
                 msg += "\n".join(attempt_errors[:2])
                 msg += f"\n\n⚠️ Warnings:\n{warn_block[:350]}"
 
@@ -587,6 +907,7 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
         cleanup_temp_files(file_prefix)
 
 
+# --- Render Webhook + Health Check Server ---
 class BotHTTPHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
