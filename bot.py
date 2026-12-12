@@ -5,6 +5,8 @@ import os
 import shutil
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -14,11 +16,12 @@ from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 import yt_dlp
 
 # ================= Setting များ =================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9164621466:AAEDCjTtUFShapXYkH7mhfwoeslXOK9dNR0")
 RAW_CHANNEL_ID = os.getenv("CHANNEL_ID", "@MelodyScript")
 CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/MelodyScript")
 RAW_OWNER_IDS = os.getenv("OWNER_IDS", "5573233402")
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+PROXY_URL = os.getenv("PROXY_URL", "").strip()
 # ================================================
 
 try:
@@ -34,15 +37,35 @@ bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
 
 DOWNLOAD_DIR = "downloads"
 USERS_FILE = "verified_users.json"
-RUNTIME_COOKIES_FILE = "/tmp/yt_cookies.txt" if os.name != "nt" else "runtime_cookies.txt"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 users_lock = threading.Lock()
 user_links = {}
 
 
-def prepare_cookies_file() -> tuple[str | None, int, str]:
-    """Render Secret File (/etc/secrets/cookies.txt), local cookies.txt, သို့မဟုတ် COOKIES_TXT မှ ဖတ်မယ်"""
+class YtdlpLogger:
+    def __init__(self):
+        self.warnings = []
+        self.errors = []
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        text = str(msg).strip()
+        if text and text not in self.warnings:
+            self.warnings.append(text)
+
+    def error(self, msg):
+        text = str(msg).strip()
+        if text and text not in self.errors:
+            self.errors.append(text)
+
+
+def load_cookie_lines() -> tuple[list[str], str]:
     raw_content = ""
     source = "None"
 
@@ -56,7 +79,6 @@ def prepare_cookies_file() -> tuple[str | None, int, str]:
     if not raw_content:
         env_val = os.getenv("COOKIES_TXT", "").strip()
         if env_val:
-            # Base64 နဲ့ ထည့်ထားရင် အလိုအလျောက် ပြန်ဖြည်မယ်
             if "\t" not in env_val and "\n" not in env_val:
                 try:
                     decoded = base64.b64decode(env_val).decode("utf-8", errors="ignore")
@@ -68,22 +90,27 @@ def prepare_cookies_file() -> tuple[str | None, int, str]:
             source = "ENV:COOKIES_TXT"
 
     if not raw_content.strip():
-        return None, 0, "None"
+        return [], "None"
 
-    # Valid Netscape cookie lines စစ်မယ်
     valid_lines = [
-        line for line in raw_content.splitlines()
+        line.strip()
+        for line in raw_content.splitlines()
         if line.strip() and (line.startswith("#HttpOnly_") or not line.startswith("#")) and "\t" in line
     ]
     if not valid_lines:
-        return None, 0, f"{source} (Format ပျက်နေသည်)"
+        return [], f"{source} (Format ပျက်နေသည်)"
 
-    with open(RUNTIME_COOKIES_FILE, "w", encoding="utf-8", newline="\n") as out:
+    return valid_lines, source
+
+
+def write_temp_cookie_file(dest_path: str, valid_lines: list[str]) -> str | None:
+    if not valid_lines:
+        return None
+    with open(dest_path, "w", encoding="utf-8", newline="\n") as out:
         out.write("# Netscape HTTP Cookie File\n")
         for line in valid_lines:
-            out.write(line.strip() + "\n")
-
-    return RUNTIME_COOKIES_FILE, len(valid_lines), source
+            out.write(line + "\n")
+    return dest_path
 
 
 def load_verified_users() -> set:
@@ -178,8 +205,9 @@ def send_stats(message):
     mode_str = "Webhook (No 409)" if RENDER_URL else "Local Polling"
     has_ffmpeg = "✅" if shutil.which("ffmpeg") else "❌"
     has_deno = "✅" if shutil.which("deno") else "❌"
-    cookie_path, cookie_count, cookie_src = prepare_cookies_file()
-    cookie_status = f"✅ ({cookie_count} lines / {cookie_src})" if cookie_path else f"❌ ({cookie_src})"
+    cookie_lines, cookie_src = load_cookie_lines()
+    cookie_status = f"✅ ({len(cookie_lines)} lines / {cookie_src})" if cookie_lines else f"❌ ({cookie_src})"
+    proxy_status = "✅" if PROXY_URL else "❌"
     ytdlp_ver = getattr(yt_dlp.version, "__version__", "unknown")
 
     bot.reply_to(
@@ -188,9 +216,76 @@ def send_stats(message):
         f"• Mode: {mode_str}\n"
         f"• yt-dlp: {ytdlp_ver}\n"
         f"• Users: {len(verified_users)} ဦး\n"
-        f"• FFmpeg: {has_ffmpeg} | Deno: {has_deno}\n"
+        f"• FFmpeg: {has_ffmpeg} | Deno: {has_deno} | Proxy: {proxy_status}\n"
         f"• Cookies: {cookie_status}",
     )
+
+
+@bot.message_handler(commands=["ytcheck"])
+def yt_diagnostic(message):
+    if message.from_user.id not in OWNER_IDS:
+        return
+    status_msg = bot.reply_to(message, "🔍 YouTube ချိတ်ဆက်မှုကို စစ်ဆေးနေပါတယ်...")
+
+    def run_check():
+        # 1. Direct HTTP Status Check
+        http_status = ""
+        try:
+            req = urllib.request.Request(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                http_status = f"HTTP {resp.status}"
+        except urllib.error.HTTPError as e:
+            http_status = f"HTTP {e.code} ({e.reason})"
+        except Exception as e:
+            http_status = f"Net Error: {str(e)[:80]}"
+
+        # 2. yt-dlp Extract Check with full warnings
+        cookie_lines, cookie_src = load_cookie_lines()
+        tmp_cookie = os.path.join(DOWNLOAD_DIR, f"diag_{uuid.uuid4().hex[:6]}_cookies.txt")
+        cookie_path = write_temp_cookie_file(tmp_cookie, cookie_lines)
+        logger = YtdlpLogger()
+        ydl_result = ""
+
+        try:
+            opts = {
+                "quiet": True,
+                "no_warnings": False,
+                "logger": logger,
+                "source_address": "0.0.0.0",
+                "skip_download": True,
+            }
+            if cookie_path:
+                opts["cookiefile"] = cookie_path
+            if PROXY_URL:
+                opts["proxy"] = PROXY_URL
+
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ", download=False)
+                ydl_result = f"✅ OK ({info.get('title', 'Video')[:40]})"
+        except Exception as e:
+            ydl_result = f"❌ {str(e).splitlines()[0][:150]}"
+        finally:
+            if os.path.exists(tmp_cookie):
+                os.remove(tmp_cookie)
+
+        warn_text = "\n".join(logger.warnings[:4]) if logger.warnings else "None"
+        ytdlp_ver = getattr(yt_dlp.version, "__version__", "unknown")
+        has_deno = "✅" if shutil.which("deno") else "❌"
+
+        report = (
+            f"🧪 YouTube Diagnostic\n"
+            f"• yt-dlp: {ytdlp_ver} | Deno: {has_deno}\n"
+            f"• Cookies: {len(cookie_lines)} ({cookie_src})\n"
+            f"• Direct HTTP: {http_status}\n"
+            f"• Extract: {ydl_result}\n\n"
+            f"⚠️ Warnings:\n{warn_text[:600]}"
+        )
+        bot.edit_message_text(report, message.chat.id, status_msg.message_id, disable_web_page_preview=True)
+
+    threading.Thread(target=run_check, daemon=True).start()
 
 
 @bot.message_handler(commands=["start", "help"])
@@ -309,17 +404,30 @@ def handle_callbacks(call):
         ).start()
 
 
-def build_ydl_opts(outtmpl: str, mode: str, quality: str, has_ffmpeg: bool, cookie_path: str | None, clients: list | None) -> dict:
+def build_ydl_opts(
+    outtmpl: str,
+    mode: str,
+    quality: str,
+    has_ffmpeg: bool,
+    cookie_path: str | None,
+    clients: list | None,
+    logger: YtdlpLogger,
+) -> dict:
     opts = {
         "outtmpl": outtmpl,
         "noplaylist": True,
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,
+        "logger": logger,
         "geo_bypass": True,
+        "source_address": "0.0.0.0",
     }
 
     if cookie_path:
         opts["cookiefile"] = cookie_path
+
+    if PROXY_URL:
+        opts["proxy"] = PROXY_URL
 
     if clients:
         opts["extractor_args"] = {"youtube": {"player_client": clients}}
@@ -363,29 +471,33 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
     file_prefix = f"{chat_id}_{link_id}_{uuid.uuid4().hex[:6]}_"
     outtmpl = os.path.join(DOWNLOAD_DIR, f"{file_prefix}%(id)s.%(ext)s")
     has_ffmpeg = shutil.which("ffmpeg") is not None
-    cookie_path, cookie_count, _ = prepare_cookies_file()
+    cookie_lines, _ = load_cookie_lines()
 
-    # Cookies ရှိရင် android မသုံးဘဲ web/safari client သုံးမယ်
-    if cookie_path:
-        strategies = [
-            ("default+cookies", None),
-            ("safari+cookies", ["web_safari", "web_embedded", "-tv_downgraded"]),
-        ]
-    else:
-        strategies = [
-            ("default", None),
-            ("tv_embedded", ["tv_embedded", "web_embedded"]),
-        ]
+    strategies = []
+    if cookie_lines:
+        strategies.append(("web+cookies", True, None))
+        strategies.append(("mweb+cookies", True, ["mweb", "web"]))
+    # Cookies မပါဘဲ android_vr client နဲ့ပါ Fallback စမ်းမယ်
+    strategies.append(("android_vr", False, ["android_vr", "web"]))
 
     info = None
     file_path = None
     attempt_errors = []
+    all_warnings = []
 
     try:
-        for label, clients in strategies:
+        for label, use_cookies, clients in strategies:
+            logger = YtdlpLogger()
             try:
                 cleanup_temp_files(file_prefix)
-                ydl_opts = build_ydl_opts(outtmpl, mode, quality, has_ffmpeg, cookie_path, clients)
+                cookie_path = None
+                if use_cookies and cookie_lines:
+                    cookie_path = write_temp_cookie_file(
+                        os.path.join(DOWNLOAD_DIR, f"{file_prefix}cookies.txt"),
+                        cookie_lines,
+                    )
+
+                ydl_opts = build_ydl_opts(outtmpl, mode, quality, has_ffmpeg, cookie_path, clients, logger)
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url, download=True)
                     downloads = info.get("requested_downloads")
@@ -396,7 +508,11 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
 
                 if not file_path or not os.path.exists(file_path):
                     for fname in os.listdir(DOWNLOAD_DIR):
-                        if fname.startswith(file_prefix) and not fname.endswith(".part"):
+                        if (
+                            fname.startswith(file_prefix)
+                            and not fname.endswith(".part")
+                            and not fname.endswith("cookies.txt")
+                        ):
                             file_path = os.path.join(DOWNLOAD_DIR, fname)
                             break
 
@@ -404,24 +520,28 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
                     attempt_errors.clear()
                     break
             except Exception as e:
-                err_short = str(e).splitlines()[0][:180]
+                err_short = str(e).splitlines()[0][:140]
                 attempt_errors.append(f"[{label}] {err_short}")
-                print(f"[Download Attempt {label} Error]: {e}")
+                for w in logger.warnings[:2]:
+                    all_warnings.append(f"[{label}] {w[:150]}")
+                print(f"[Download Attempt {label} Error]: {e} | Warnings: {logger.warnings}")
 
         if attempt_errors or not file_path or not os.path.exists(file_path):
-            combined = "\n".join(attempt_errors)
+            combined = "\n".join(attempt_errors + all_warnings)
             combined_lower = combined.lower()
 
-            if "sign in to confirm" in combined_lower or "not a bot" in combined_lower:
-                msg = (
-                    "❌ YouTube က Cloud Server IP ကို Bot စစ်နေလို့ ဒေါင်းမရဖြစ်နေပါတယ်။\n"
-                    "👉 Render → Environment → Secret Files မှာ cookies.txt ထည့်ပေးဖို့ လိုပါတယ်။"
-                )
+            if "429" in combined_lower or "too many requests" in combined_lower:
+                msg = "❌ YouTube က လက်ရှိ Server IP ကို ခဏကန့်သတ်ထားပါတယ် (HTTP 429)။"
+            elif "sign in to confirm" in combined_lower or "not a bot" in combined_lower:
+                msg = "❌ YouTube က Server IP ကို Bot စစ်နေလို့ ဒေါင်းမရဖြစ်နေပါတယ်။ Cookies အသစ်လဲပေးဖို့ လိုပါတယ်။"
             else:
                 msg = "❌ ဒေါင်းလုဒ်ဆွဲမရပါ။ Link မှားနေတာ သို့မဟုတ် Private Video ဖြစ်နေနိုင်ပါတယ်။"
 
             if user_id in OWNER_IDS:
-                msg += f"\n\n🛠 Owner Debug (Cookies={cookie_count}):\n{combined[:350]}"
+                warn_block = "\n".join(all_warnings[:3]) if all_warnings else "None"
+                msg += f"\n\n🛠 Owner Debug (Cookies={len(cookie_lines)}):\n"
+                msg += "\n".join(attempt_errors[:2])
+                msg += f"\n\n⚠️ Warnings:\n{warn_block[:350]}"
 
             bot.edit_message_text(msg, chat_id, msg_id, disable_web_page_preview=True)
             return
