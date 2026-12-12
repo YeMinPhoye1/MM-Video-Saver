@@ -1,11 +1,11 @@
+import hashlib
 import json
 import os
 import shutil
-import signal
 import threading
 import time
 import uuid
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import telebot
 from telebot.apihelper import ApiTelegramException
@@ -17,6 +17,8 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 RAW_CHANNEL_ID = os.getenv("CHANNEL_ID", "@MelodyScript")
 CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/MelodyScript")
 RAW_OWNER_IDS = os.getenv("OWNER_IDS", "5573233402")
+# Render က RENDER_EXTERNAL_URL ကို အလိုအလျောက် ပေးပါတယ်
+RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 # ================================================
 
 try:
@@ -25,15 +27,16 @@ except ValueError:
     CHANNEL_ID = RAW_CHANNEL_ID
 
 OWNER_IDS = {int(x.strip()) for x in RAW_OWNER_IDS.split(",") if x.strip().isdigit()}
+WEBHOOK_SECRET = hashlib.sha256(BOT_TOKEN.encode("utf-8")).hexdigest()[:24]
+WEBHOOK_PATH = f"/webhook/{WEBHOOK_SECRET}"
 
-bot = telebot.TeleBot(BOT_TOKEN)
+bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
 
 DOWNLOAD_DIR = "downloads"
 USERS_FILE = "verified_users.json"
 COOKIES_FILE = "cookies.txt"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
-# Render Environment မှာ COOKIES_TXT ထည့်ထားရင် ဖိုင်အဖြစ် အလိုအလျောက် သိမ်းမယ်
 COOKIES_ENV = os.getenv("COOKIES_TXT", "").strip()
 if COOKIES_ENV:
     with open(COOKIES_FILE, "w", encoding="utf-8") as cf:
@@ -41,7 +44,6 @@ if COOKIES_ENV:
 
 users_lock = threading.Lock()
 user_links = {}
-running = True
 
 
 def load_verified_users() -> set:
@@ -133,13 +135,17 @@ def send_my_id(message):
 def send_stats(message):
     if message.from_user.id not in OWNER_IDS:
         return
-    has_cookies = "✅ ရှိပါတယ်" if os.path.exists(COOKIES_FILE) else "❌ မရှိသေးပါ"
+    mode_str = "Webhook (No 409)" if RENDER_URL else "Local Polling"
     has_ffmpeg = "✅ ရှိပါတယ်" if shutil.which("ffmpeg") else "❌ မရှိသေးပါ"
+    has_deno = "✅ ရှိပါတယ်" if shutil.which("deno") else "❌ မရှိသေးပါ"
+    has_cookies = "✅ ရှိပါတယ်" if os.path.exists(COOKIES_FILE) else "❌ မရှိသေးပါ"
     bot.reply_to(
         message,
         f"📊 **Bot Status**\n"
+        f"• Mode: `{mode_str}`\n"
         f"• အတည်ပြုပြီး User: **{len(verified_users)} ဦး**\n"
         f"• FFmpeg: {has_ffmpeg}\n"
+        f"• Deno (YouTube JS): {has_deno}\n"
         f"• YouTube Cookies: {has_cookies}",
         parse_mode="Markdown",
     )
@@ -261,30 +267,24 @@ def handle_callbacks(call):
         ).start()
 
 
-def build_ydl_opts(outtmpl: str, mode: str, quality: str, has_ffmpeg: bool, use_alt_client: bool = False) -> dict:
+def build_ydl_opts(outtmpl: str, mode: str, quality: str, has_ffmpeg: bool, client_mode: str = "default") -> dict:
+    # User-Agent ကို အတင်းမပြောင်းဘဲ yt-dlp ရဲ့ Default Header အတိုင်း သုံးမှ Player Response မှန်ကန်ပါမယ်
     opts = {
         "outtmpl": outtmpl,
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
         "geo_bypass": True,
-        "nocheckcertificate": True,
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            )
-        },
     }
 
     has_cookies = os.path.exists(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0
     if has_cookies:
         opts["cookiefile"] = COOKIES_FILE
-    elif use_alt_client:
+
+    if client_mode == "android":
         opts["extractor_args"] = {
             "youtube": {
-                "player_client": ["ios", "android", "tv_embedded"],
+                "player_client": ["android", "web_safari"],
             }
         }
 
@@ -333,10 +333,10 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
     last_error = None
 
     try:
-        for use_alt in (False, True):
+        for client_mode in ("default", "android"):
             try:
                 cleanup_temp_files(file_prefix)
-                ydl_opts = build_ydl_opts(outtmpl, mode, quality, has_ffmpeg, use_alt_client=use_alt)
+                ydl_opts = build_ydl_opts(outtmpl, mode, quality, has_ffmpeg, client_mode=client_mode)
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url, download=True)
                     downloads = info.get("requested_downloads")
@@ -356,7 +356,7 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
                     break
             except Exception as e:
                 last_error = e
-                print(f"[Download Attempt alt={use_alt} Error]: {e}")
+                print(f"[Download Attempt mode={client_mode} Error]: {e}")
 
         if last_error or not file_path or not os.path.exists(file_path):
             err_str = str(last_error) if last_error else "File not found"
@@ -364,15 +364,15 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
 
             if "sign in to confirm" in err_lower or "not a bot" in err_lower or "cookies" in err_lower:
                 msg = (
-                    "❌ YouTube က Server IP ကို Bot စစ်နေလို့ ဒေါင်းမရဖြစ်နေပါတယ်။\n"
-                    "👉 Render Environment Variables မှာ COOKIES_TXT ထည့်ပေးဖို့ လိုပါတယ်။"
+                    "❌ YouTube က Cloud Server IP ကို Bot စစ်နေလို့ ဒေါင်းမရဖြစ်နေပါတယ်။\n"
+                    "👉 Render Environment Variables ထဲမှာ COOKIES_TXT ထည့်ပေးလိုက်ရင် ချက်ချင်းရပါမယ်။"
                 )
             else:
                 msg = "❌ ဒေါင်းလုဒ်ဆွဲမရပါ။ Link မှားနေတာ သို့မဟုတ် Private Video ဖြစ်နေနိုင်ပါတယ်။"
                 if user_id in OWNER_IDS:
                     msg += f"\n\n🛠 Owner Debug:\n{err_str[:250]}"
 
-            bot.edit_message_text(msg, chat_id, msg_id)
+            bot.edit_message_text(msg, chat_id, msg_id, disable_web_page_preview=True)
             return
 
         file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
@@ -416,8 +416,8 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
         cleanup_temp_files(file_prefix)
 
 
-# --- 24/7 Keep-Alive Web Server ---
-class HealthCheckHandler(BaseHTTPRequestHandler):
+# --- Render Webhook + Health Check Server ---
+class BotHTTPHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
@@ -427,49 +427,48 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
 
+    def do_POST(self):
+        if self.path != WEBHOOK_PATH:
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length).decode("utf-8")
+
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+        try:
+            update = telebot.types.Update.de_json(body)
+            threading.Thread(target=bot.process_new_updates, args=([update],), daemon=True).start()
+        except Exception as e:
+            print(f"[Webhook Update Error]: {e}")
+
     def log_message(self, format, *args):
         return
 
 
-def start_health_server():
-    port = int(os.getenv("PORT", 8080))
-    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
-    server.serve_forever()
-
-
-# --- Error 409 မတက်အောင် Safe Shutdown & Polling ---
-def handle_shutdown(signum, frame):
-    global running
-    running = False
-    print("Shutdown signal received. Stopping bot...")
-    bot.stop_polling()
-
-
-signal.signal(signal.SIGTERM, handle_shutdown)
-signal.signal(signal.SIGINT, handle_shutdown)
-
-
-def start_polling_safely():
-    time.sleep(4)
-    while running:
-        try:
-            bot.remove_webhook()
-            print("Bot စတင်အလုပ်လုပ်နေပါပြီ (24/7 Ready)...")
-            bot.polling(non_stop=False, timeout=20, long_polling_timeout=20)
-        except ApiTelegramException as e:
-            if e.error_code == 409:
-                print("⚠️ Error 409: တခြား Instance ပိတ်သွားအောင် 5 စက္ကန့်စောင့်ပြီး ပြန်ချိတ်နေပါတယ်...")
-                time.sleep(5)
-            else:
-                print(f"[Telegram API Error]: {e}")
-                time.sleep(5)
-        except Exception as e:
-            if not running:
-                break
-            print(f"[Polling Error]: {e}")
-            time.sleep(5)
+def register_webhook():
+    time.sleep(2)
+    webhook_url = f"{RENDER_URL}{WEBHOOK_PATH}"
+    try:
+        bot.set_webhook(url=webhook_url, drop_pending_updates=True)
+        print(f"✅ Webhook ချိတ်ဆက်ပြီးပါပြီ: {RENDER_URL}/webhook/****")
+    except Exception as e:
+        print(f"❌ Webhook Error: {e}")
 
 
 if __name__ == "__main__":
-    threading.Thread(target=start_health_server, daemon=True).start()
-    start_polling_safely()
+    port = int(os.getenv("PORT", 8080))
+    if RENDER_URL:
+        # Render ပေါ်မှာ Webhook Mode နဲ့ Run မယ် (Error 409 လုံးဝမတက်တော့ပါ)
+        threading.Thread(target=register_webhook, daemon=True).start()
+        print(f"🚀 Webhook Server စတင်နေပါပြီ (Port {port})...")
+        ThreadingHTTPServer(("0.0.0.0", port), BotHTTPHandler).serve_forever()
+    else:
+        # ကိုယ့်ကွန်ပျူတာမှာ စမ်းရင် Polling Mode နဲ့ Run မယ်
+        bot.remove_webhook()
+        print("💻 Local Polling Mode စတင်နေပါပြီ...")
+        bot.infinity_polling(skip_pending=True)
