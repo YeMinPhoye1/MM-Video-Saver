@@ -1,6 +1,7 @@
 import asyncio
 import base64
 from contextlib import ExitStack
+from datetime import datetime, timezone
 import hashlib
 import html
 import json
@@ -30,6 +31,14 @@ try:
 except ImportError:
     HAS_TELETHON = False
 
+try:
+    import firebase_admin
+    from firebase_admin import credentials, firestore
+
+    HAS_FIREBASE = True
+except ImportError:
+    HAS_FIREBASE = False
+
 # ================= Setting များ =================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 RAW_CHANNEL_ID = os.getenv("CHANNEL_ID", "@MelodyScript")
@@ -38,7 +47,7 @@ RAW_OWNER_IDS = os.getenv("OWNER_IDS", "5573233402")
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 PROXY_URL = os.getenv("PROXY_URL", "").strip()
 
-# Telethon (MTProto 2GB Upload) အတွက် my.telegram.org မှ ရသော API_ID & API_HASH
+# Telethon (MTProto 2GB Upload)
 RAW_API_ID = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
 API_ID = int(RAW_API_ID) if RAW_API_ID.isdigit() else 0
@@ -70,9 +79,9 @@ BROWSER_HEADERS = {
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 
 users_lock = threading.Lock()
+db_init_lock = threading.Lock()
 warp_lock = threading.Lock()
 telethon_init_lock = threading.Lock()
-# Render Free RAM (512MB) မပြည့်အောင် တစ်ပြိုင်နက် Download 2 ခုပဲ ခွင့်ပြုမယ်
 download_semaphore = threading.Semaphore(2)
 user_links = {}
 
@@ -83,6 +92,12 @@ warp_status_msg = "⏳ Starting..."
 telethon_loop = None
 telethon_client = None
 telethon_status_msg = "❌ API_ID/API_HASH မထည့်ရသေးပါ"
+
+firestore_db = None
+db_status_msg = "⚠️ Local JSON (firebase.json မထည့်ရသေးပါ)"
+all_users = set()
+verified_users = set()
+total_downloads = 0
 
 
 def safe_edit_text(text: str, chat_id: int, msg_id: int, reply_markup=None, disable_web_page_preview: bool = False):
@@ -96,6 +111,185 @@ def safe_edit_text(text: str, chat_id: int, msg_id: int, reply_markup=None, disa
         )
     except Exception:
         pass
+
+
+# ================= Firebase Firestore Database =================
+def load_local_users():
+    if os.path.exists(USERS_FILE):
+        try:
+            with open(USERS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            with users_lock:
+                for uid in data:
+                    if isinstance(uid, int):
+                        verified_users.add(uid)
+                        all_users.add(uid)
+        except Exception:
+            pass
+
+
+def save_local_users():
+    try:
+        with users_lock:
+            snapshot = list(verified_users)
+        with open(USERS_FILE, "w", encoding="utf-8") as f:
+            json.dump(snapshot, f)
+    except Exception:
+        pass
+
+
+def load_firebase_cred_dict() -> tuple[dict | None, str]:
+    for path in ("/etc/secrets/firebase.json", "firebase.json"):
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f), path
+
+    env_val = os.getenv("FIREBASE_CRED_JSON", "").strip()
+    if env_val:
+        try:
+            if not env_val.startswith("{"):
+                env_val = base64.b64decode(env_val).decode("utf-8")
+            return json.loads(env_val), "ENV:FIREBASE_CRED_JSON"
+        except Exception as e:
+            return None, f"ENV Error: {str(e)[:50]}"
+
+    return None, "None"
+
+
+def init_database() -> bool:
+    global firestore_db, db_status_msg, total_downloads
+
+    with db_init_lock:
+        if firestore_db is not None:
+            return True
+
+        if not HAS_FIREBASE:
+            db_status_msg = "❌ firebase-admin မရှိပါ"
+            return False
+
+        try:
+            cred_dict, src = load_firebase_cred_dict()
+            if not cred_dict:
+                db_status_msg = f"⚠️ Local JSON (firebase.json မတွေ့ပါ: {src})"
+                return False
+
+            if not firebase_admin._apps:
+                cred = credentials.Certificate(cred_dict)
+                firebase_admin.initialize_app(cred)
+
+            client = firestore.client()
+
+            # Firestore မှ သိမ်းထားပြီးသား User အားလုံးကို RAM ထဲ ပြန်ဆွဲတင်မယ်
+            loaded_all = set()
+            loaded_verified = set()
+            for doc in client.collection("bot_users").stream():
+                data = doc.to_dict() or {}
+                uid = data.get("user_id")
+                if uid is None and doc.id.isdigit():
+                    uid = int(doc.id)
+                if isinstance(uid, int):
+                    loaded_all.add(uid)
+                    if data.get("verified", True):
+                        loaded_verified.add(uid)
+
+            # စုစုပေါင်း Download အရေအတွက် ဖတ်မယ်
+            stats_doc = client.collection("bot_meta").document("stats").get()
+            loaded_downloads = 0
+            if stats_doc.exists:
+                loaded_downloads = int((stats_doc.to_dict() or {}).get("total_downloads", 0))
+
+            with users_lock:
+                all_users.update(loaded_all)
+                verified_users.update(loaded_verified)
+                total_downloads = max(total_downloads, loaded_downloads)
+
+            firestore_db = client
+            db_status_msg = f"✅ Firebase Firestore ({src})"
+            print(f"✅ Firebase Firestore ချိတ်ဆက်ပြီးပါပြီ (Users: {len(all_users)}, Downloads: {total_downloads})")
+            return True
+
+        except Exception as e:
+            db_status_msg = f"❌ Firebase Error: {str(e)[:80]}"
+            print(f"[Firebase Init Error]: {e}")
+            return False
+
+
+def _write_user_to_firestore(user_id: int, username: str, first_name: str, verified: bool):
+    if firestore_db is None:
+        return
+    try:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        doc_ref = firestore_db.collection("bot_users").document(str(user_id))
+        payload = {
+            "user_id": user_id,
+            "username": username,
+            "first_name": first_name,
+            "verified": verified,
+            "last_seen": now_iso,
+        }
+        if not doc_ref.get().exists:
+            payload["joined_at"] = now_iso
+            payload["downloads"] = 0
+        doc_ref.set(payload, merge=True)
+    except Exception as e:
+        print(f"[Firestore User Save Error]: {e}")
+
+
+def save_user_record(user, verified: bool = False):
+    user_id = user.id
+    username = user.username or ""
+    first_name = user.first_name or ""
+
+    should_sync = False
+    with users_lock:
+        is_new = user_id not in all_users
+        newly_verified = verified and (user_id not in verified_users)
+        if is_new:
+            all_users.add(user_id)
+            should_sync = True
+        if newly_verified:
+            verified_users.add(user_id)
+            should_sync = True
+
+    if not should_sync:
+        return
+
+    if firestore_db is not None:
+        threading.Thread(
+            target=_write_user_to_firestore,
+            args=(user_id, username, first_name, verified),
+            daemon=True,
+        ).start()
+    elif verified:
+        save_local_users()
+
+
+def _increment_download_firestore(user_id: int):
+    if firestore_db is None:
+        return
+    try:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        firestore_db.collection("bot_meta").document("stats").set(
+            {"total_downloads": firestore.Increment(1), "updated_at": now_iso},
+            merge=True,
+        )
+        firestore_db.collection("bot_users").document(str(user_id)).set(
+            {"downloads": firestore.Increment(1), "last_seen": now_iso},
+            merge=True,
+        )
+    except Exception as e:
+        print(f"[Firestore Download Stat Error]: {e}")
+
+
+def record_download_stat(user_id: int):
+    global total_downloads
+    with users_lock:
+        total_downloads += 1
+    if firestore_db is not None:
+        threading.Thread(target=_increment_download_firestore, args=(user_id,), daemon=True).start()
+
+
+load_local_users()
 
 
 # ================= Telethon (MTProto 2GB Upload) =================
@@ -129,7 +323,6 @@ def ensure_telethon_ready() -> bool:
                 time.sleep(0.1)
 
         async def _connect():
-            # receive_updates=False ထားမှ pyTelegramBotAPI Webhook နဲ့ လုံးဝမတိုက်ပါဘူး
             client = TelegramClient(
                 MemorySession(),
                 API_ID,
@@ -179,7 +372,6 @@ def upload_via_telethon(
         threading.Thread(target=safe_edit_text, args=(text, chat_id, msg_id), daemon=True).start()
 
     async def _send():
-        # Target User Entity ရှာမယ် (Username ရှိရင် အရင်သုံးမယ်၊ မရှိရင် InputPeerUser fallback)
         entity = None
         if username:
             try:
@@ -212,7 +404,6 @@ def upload_via_telethon(
                     )
                 )
 
-        # part_size_kb=512 က Upload speed အမြန်ဆုံးဖြစ်စေပါတယ်
         await telethon_client.send_file(
             entity,
             file_path,
@@ -463,35 +654,19 @@ def write_temp_cookie_file(dest_path: str, valid_lines: list[str]) -> str | None
     return dest_path
 
 
-def load_verified_users() -> set:
-    if os.path.exists(USERS_FILE):
-        try:
-            with open(USERS_FILE, "r", encoding="utf-8") as f:
-                return set(json.load(f))
-        except Exception:
-            return set()
-    return set()
-
-
-def save_verified_user(user_id: int):
-    with users_lock:
-        if user_id not in verified_users:
-            verified_users.add(user_id)
-            with open(USERS_FILE, "w", encoding="utf-8") as f:
-                json.dump(list(verified_users), f)
-
-
-verified_users = load_verified_users()
-
-
-def is_user_allowed(user_id: int) -> bool:
-    if user_id in OWNER_IDS or user_id in verified_users:
+def is_user_allowed(user) -> bool:
+    user_id = user.id
+    if user_id in OWNER_IDS:
+        save_user_record(user, verified=True)
+        return True
+    if user_id in verified_users:
         return True
     try:
         member = bot.get_chat_member(CHANNEL_ID, user_id)
         if member.status in ("member", "administrator", "creator"):
-            save_verified_user(user_id)
+            save_user_record(user, verified=True)
             return True
+        save_user_record(user, verified=False)
         return False
     except ApiTelegramException as e:
         print(f"[Channel Check Error]: {e}")
@@ -555,6 +730,8 @@ def send_my_id(message):
 def send_stats(message):
     if message.from_user.id not in OWNER_IDS:
         return
+    if firestore_db is None and HAS_FIREBASE:
+        init_database()
     if API_ID and API_HASH and telethon_client is None:
         ensure_telethon_ready()
     mode_str = "Webhook (No 409)" if RENDER_URL else "Local Polling"
@@ -571,8 +748,10 @@ def send_stats(message):
         message,
         f"📊 Bot Status\n"
         f"• Mode: {mode_str}\n"
+        f"• Database: {db_status_msg}\n"
+        f"• Users: {len(all_users)} ဦး (Verified: {len(verified_users)})\n"
+        f"• Total Downloads: {total_downloads}\n"
         f"• yt-dlp: {ytdlp_ver}\n"
-        f"• Users: {len(verified_users)} ဦး\n"
         f"• FFmpeg: {has_ffmpeg} | Deno: {has_deno} | gallery-dl: {has_gdl}\n"
         f"• Telethon (2GB): {telethon_status_msg}\n"
         f"• WARP: {warp_status_msg}\n"
@@ -639,6 +818,7 @@ def yt_diagnostic(message):
         report = (
             f"🧪 YouTube Diagnostic\n"
             f"• yt-dlp: {ytdlp_ver} | Deno: {has_deno}\n"
+            f"• Database: {db_status_msg}\n"
             f"• Telethon (2GB): {telethon_status_msg}\n"
             f"• WARP: {warp_status_msg}\n"
             f"• Active Proxy: {yt_proxy_label}\n"
@@ -654,7 +834,7 @@ def yt_diagnostic(message):
 
 @bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
-    if not is_user_allowed(message.from_user.id):
+    if not is_user_allowed(message.from_user):
         send_force_sub_prompt(message.chat.id)
         return
 
@@ -668,7 +848,7 @@ def send_welcome(message):
 
 @bot.message_handler(func=lambda message: True)
 def handle_link(message):
-    if not is_user_allowed(message.from_user.id):
+    if not is_user_allowed(message.from_user):
         send_force_sub_prompt(message.chat.id)
         return
 
@@ -707,7 +887,7 @@ def handle_callbacks(call):
     msg_id = call.message.message_id
 
     if call.data == "check_sub":
-        if is_user_allowed(user_id):
+        if is_user_allowed(call.from_user):
             bot.answer_callback_query(call.id, "✅ အတည်ပြုပြီးပါပြီ!")
             safe_edit_text(
                 "✅ အကောင့်ကို မှတ်ထားပြီးပါပြီ! နောက်တစ်ခါ ထပ် Join စရာမလိုတော့ပါဘူး။\n\n"
@@ -756,7 +936,7 @@ def handle_callbacks(call):
         return
 
     if parts[0] == "dl" and len(parts) == 4:
-        if not is_user_allowed(user_id):
+        if not is_user_allowed(call.from_user):
             bot.answer_callback_query(call.id, "❌ Channel ကို အရင် Join ပါ!", show_alert=True)
             send_force_sub_prompt(chat_id)
             return
@@ -1004,6 +1184,7 @@ def download_and_send_photos(chat_id: int, user_id: int, msg_id: int, url: str):
         for path in other_files:
             send_single_image(chat_id, path, caption="🖼 ပုံဒေါင်းလုဒ်ပြီးပါပြီ။")
 
+        record_download_stat(user_id)
         try:
             bot.delete_message(chat_id, msg_id)
         except Exception:
@@ -1035,7 +1216,6 @@ def build_ydl_opts(
         "no_warnings": False,
         "logger": logger,
         "geo_bypass": True,
-        # အကြာကြီးရပ်မနေအောင် Timeout နဲ့ Multi-thread download ထည့်ထားမယ်
         "socket_timeout": 20,
         "retries": 3,
         "fragment_retries": 3,
@@ -1070,7 +1250,6 @@ def build_ydl_opts(
             opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
     else:
         if has_ffmpeg:
-            # H.264 (avc1) MP4 + M4A ကို ဦးစားပေးမှ FFmpeg က Re-encode မလုပ်ဘဲ 1 စက္ကန့်အတွင်း Merge ပြီးပါမယ်
             opts["format"] = (
                 f"bestvideo[height<={quality}][vcodec^=avc1]+bestaudio[ext=m4a]/"
                 f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
@@ -1240,7 +1419,6 @@ def download_and_send(
                 else f"🎬 {title[:100]} ({quality}p)"
             )
 
-            # 2GB အထက်ဆိုရင် Telegram ခွင့်မပြုပါ
             if file_size_mb > 1950:
                 safe_edit_text(
                     f"⚠️ ဖိုင်ဆိုဒ်က {file_size_mb:.1f} MB (2GB ကျော်) ရှိနေလို့ ပို့ခွင့်မပြုပါ။ Quality ပိုနိမ့်တာ ပြန်ရွေးပါ။",
@@ -1250,7 +1428,6 @@ def download_and_send(
                 )
                 return
 
-            # 50MB ကျော်ရင် Telethon (MTProto) နဲ့ 2GB အထိ ပို့မယ်
             if file_size_mb > 49.5:
                 if API_ID and API_HASH and HAS_TELETHON:
                     safe_edit_text(
@@ -1287,6 +1464,7 @@ def download_and_send(
                             supports_streaming=True,
                         )
 
+            record_download_stat(user_id)
             try:
                 bot.delete_message(chat_id, msg_id)
             except Exception:
@@ -1347,6 +1525,7 @@ def register_webhook():
 
 
 if __name__ == "__main__":
+    threading.Thread(target=init_database, daemon=True).start()
     if not PROXY_URL:
         threading.Thread(target=start_warp_proxy, daemon=True).start()
     if API_ID and API_HASH:
