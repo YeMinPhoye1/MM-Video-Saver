@@ -4,3 +4,4 @@ gallery-dl
 requests
 PySocks
 telethon
+firebase-admin
