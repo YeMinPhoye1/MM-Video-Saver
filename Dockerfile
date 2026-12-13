@@ -14,7 +14,8 @@ RUN apt-get update && apt-get install -y ffmpeg curl unzip ca-certificates && rm
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir --upgrade -r requirements.txt
+RUN pip install --no-cache-dir --upgrade -r requirements.txt \
+    && (pip install --no-cache-dir --only-binary=:all: cryptg || true)
 
 COPY . .
 CMD ["python", "bot.py"]
