@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -43,6 +44,7 @@ bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
 
 DOWNLOAD_DIR = "downloads"
 USERS_FILE = "verified_users.json"
+WARP_DIR = "/tmp/warp" if os.name != "nt" else "warp_data"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 BROWSER_HEADERS = {
@@ -55,7 +57,146 @@ BROWSER_HEADERS = {
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 
 users_lock = threading.Lock()
+warp_lock = threading.Lock()
 user_links = {}
+
+warp_proc = None
+warp_proxy_url = None
+warp_status_msg = "⏳ Starting..."
+
+
+# ================= Cloudflare WARP (wireproxy) =================
+def wait_for_port(host: str, port: int, timeout: float = 6.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=1):
+                return True
+        except OSError:
+            time.sleep(0.3)
+    return False
+
+
+def start_warp_proxy() -> bool:
+    global warp_proc, warp_proxy_url, warp_status_msg
+
+    with warp_lock:
+        if warp_proc and warp_proc.poll() is None and warp_proxy_url:
+            return True
+
+        if not shutil.which("wireproxy") or not shutil.which("wgcf"):
+            warp_status_msg = "❌ wgcf/wireproxy မရှိပါ"
+            return False
+
+        try:
+            os.makedirs(WARP_DIR, exist_ok=True)
+            wg_profile = os.path.join(WARP_DIR, "wgcf-profile.conf")
+            wireproxy_conf = os.path.join(WARP_DIR, "wireproxy.conf")
+
+            # Secret File မှာ ကိုယ်ပိုင် wgcf-profile.conf ထည့်ထားရင် အဲ့ဒါသုံးမယ်
+            if os.path.exists("/etc/secrets/wgcf-profile.conf"):
+                shutil.copy("/etc/secrets/wgcf-profile.conf", wg_profile)
+            elif not os.path.exists(wg_profile):
+                if not os.path.exists(os.path.join(WARP_DIR, "wgcf-account.toml")):
+                    reg = subprocess.run(
+                        ["wgcf", "register", "--accept-tos"],
+                        cwd=WARP_DIR,
+                        capture_output=True,
+                        text=True,
+                        timeout=25,
+                    )
+                    if reg.returncode != 0:
+                        warp_status_msg = f"❌ WARP register failed: {(reg.stderr or reg.stdout).strip()[:80]}"
+                        print(warp_status_msg)
+                        return False
+
+                gen = subprocess.run(
+                    ["wgcf", "generate"],
+                    cwd=WARP_DIR,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if gen.returncode != 0 or not os.path.exists(wg_profile):
+                    warp_status_msg = f"❌ WARP profile failed: {(gen.stderr or gen.stdout).strip()[:80]}"
+                    print(warp_status_msg)
+                    return False
+
+            # Docker IPv4-only မှာ ချိတ်ရလွယ်အောင် IPv4 Endpoint ပြောင်းမယ်
+            with open(wg_profile, "r", encoding="utf-8") as f:
+                profile_text = f.read()
+            profile_text = profile_text.replace("engage.cloudflareclient.com:2408", "162.159.192.1:2408")
+            with open(wg_profile, "w", encoding="utf-8") as f:
+                f.write(profile_text)
+
+            with open(wireproxy_conf, "w", encoding="utf-8") as f:
+                f.write(
+                    f"WGConfig = {wg_profile}\n\n"
+                    "[Socks5]\n"
+                    "BindAddress = 127.0.0.1:40000\n\n"
+                    "[http]\n"
+                    "BindAddress = 127.0.0.1:40001\n"
+                )
+
+            if warp_proc and warp_proc.poll() is None:
+                warp_proc.terminate()
+
+            warp_proc = subprocess.Popen(
+                ["wireproxy", "-c", wireproxy_conf],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+            http_ok = wait_for_port("127.0.0.1", 40001, timeout=5.0)
+            socks_ok = wait_for_port("127.0.0.1", 40000, timeout=3.0)
+
+            candidates = []
+            if http_ok:
+                candidates.append("http://127.0.0.1:40001")
+            if socks_ok:
+                candidates.append("socks5h://127.0.0.1:40000")
+
+            for candidate in candidates:
+                try:
+                    r = requests.get(
+                        "https://www.cloudflare.com/cdn-cgi/trace",
+                        proxies={"http": candidate, "https": candidate},
+                        timeout=10,
+                    )
+                    if r.status_code == 200 and "warp=on" in r.text:
+                        warp_proxy_url = candidate
+                        ip_match = re.search(r"ip=([^\n]+)", r.text)
+                        warp_ip = ip_match.group(1) if ip_match else "OK"
+                        warp_status_msg = f"✅ Active (warp=on, {warp_ip})"
+                        print(f"✅ Cloudflare WARP Proxy ချိတ်ဆက်ပြီးပါပြီ: {candidate} ({warp_ip})")
+                        return True
+                except Exception as e:
+                    print(f"[WARP test {candidate} error]: {e}")
+
+            if candidates:
+                warp_proxy_url = candidates[0]
+                warp_status_msg = "⚠️ Running (trace timeout)"
+                return True
+
+            warp_status_msg = "❌ wireproxy port မပွင့်ပါ"
+            return False
+
+        except Exception as e:
+            warp_status_msg = f"❌ WARP Error: {str(e)[:80]}"
+            print(warp_status_msg)
+            return False
+
+
+def get_youtube_proxy() -> tuple[str | None, str]:
+    """PROXY_URL ထည့်ထားရင် အဲ့ဒါသုံးမယ်၊ မထည့်ထားရင် Cloudflare WARP ကို အလိုအလျောက်သုံးမယ်"""
+    if PROXY_URL:
+        return PROXY_URL, "Custom PROXY_URL"
+    if not (warp_proc and warp_proc.poll() is None and warp_proxy_url):
+        start_warp_proxy()
+    if warp_proxy_url:
+        return warp_proxy_url, "Cloudflare WARP"
+    return None, "None"
 
 
 def is_youtube_url(url: str) -> bool:
@@ -261,7 +402,8 @@ def send_stats(message):
     has_gdl = "✅" if shutil.which("gallery-dl") else "❌"
     cookie_lines, cookie_src = load_cookie_lines()
     cookie_status = f"✅ ({len(cookie_lines)} lines / {cookie_src})" if cookie_lines else f"❌ ({cookie_src})"
-    proxy_status = "✅ (YouTube Only)" if PROXY_URL else "❌"
+    yt_proxy, yt_proxy_label = get_youtube_proxy()
+    proxy_status = f"✅ {yt_proxy_label} (YouTube Only)" if yt_proxy else "❌ None"
     ytdlp_ver = getattr(yt_dlp.version, "__version__", "unknown")
 
     bot.reply_to(
@@ -271,7 +413,8 @@ def send_stats(message):
         f"• yt-dlp: {ytdlp_ver}\n"
         f"• Users: {len(verified_users)} ဦး\n"
         f"• FFmpeg: {has_ffmpeg} | Deno: {has_deno} | gallery-dl: {has_gdl}\n"
-        f"• Proxy: {proxy_status}\n"
+        f"• WARP: {warp_status_msg}\n"
+        f"• Active YT Proxy: {proxy_status}\n"
         f"• Cookies: {cookie_status}",
     )
 
@@ -280,21 +423,22 @@ def send_stats(message):
 def yt_diagnostic(message):
     if message.from_user.id not in OWNER_IDS:
         return
-    status_msg = bot.reply_to(message, "🔍 YouTube ချိတ်ဆက်မှုကို စစ်ဆေးနေပါတယ်...")
+    status_msg = bot.reply_to(message, "🔍 YouTube + Cloudflare WARP ချိတ်ဆက်မှုကို စစ်ဆေးနေပါတယ်...")
 
     def run_check():
-        http_status = ""
+        yt_proxy, yt_proxy_label = get_youtube_proxy()
+
+        proxy_http_status = ""
         try:
-            req = urllib.request.Request(
+            r = requests.get(
                 "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-                headers={"User-Agent": "Mozilla/5.0"},
+                headers=BROWSER_HEADERS,
+                proxies={"http": yt_proxy, "https": yt_proxy} if yt_proxy else None,
+                timeout=12,
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                http_status = f"HTTP {resp.status}"
-        except urllib.error.HTTPError as e:
-            http_status = f"HTTP {e.code} ({e.reason})"
+            proxy_http_status = f"HTTP {r.status_code}"
         except Exception as e:
-            http_status = f"Net Error: {str(e)[:80]}"
+            proxy_http_status = f"Net Error: {str(e)[:80]}"
 
         cookie_lines, cookie_src = load_cookie_lines()
         tmp_cookie = os.path.join(DOWNLOAD_DIR, f"diag_{uuid.uuid4().hex[:6]}_cookies.txt")
@@ -307,13 +451,14 @@ def yt_diagnostic(message):
                 "quiet": True,
                 "no_warnings": False,
                 "logger": logger,
-                "source_address": "0.0.0.0",
                 "skip_download": True,
             }
             if cookie_path:
                 opts["cookiefile"] = cookie_path
-            if PROXY_URL:
-                opts["proxy"] = PROXY_URL
+            if yt_proxy:
+                opts["proxy"] = yt_proxy
+            else:
+                opts["source_address"] = "0.0.0.0"
 
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ", download=False)
@@ -331,11 +476,12 @@ def yt_diagnostic(message):
         report = (
             f"🧪 YouTube Diagnostic\n"
             f"• yt-dlp: {ytdlp_ver} | Deno: {has_deno}\n"
+            f"• WARP: {warp_status_msg}\n"
+            f"• Active Proxy: {yt_proxy_label}\n"
+            f"• Proxy HTTP: {proxy_http_status}\n"
             f"• Cookies: {len(cookie_lines)} ({cookie_src})\n"
-            f"• Proxy: {'✅ YouTube Only' if PROXY_URL else '❌ None'}\n"
-            f"• Direct HTTP: {http_status}\n"
             f"• Extract: {ydl_result}\n\n"
-            f"⚠️ Warnings:\n{warn_text[:600]}"
+            f"⚠️ Warnings:\n{warn_text[:500]}"
         )
         bot.edit_message_text(report, message.chat.id, status_msg.message_id, disable_web_page_preview=True)
 
@@ -367,7 +513,6 @@ def handle_link(message):
         bot.reply_to(message, "⚠️ မှန်ကန်တဲ့ Video သို့မဟုတ် Photo Link (https://...) ပို့ပေးပါ။")
         return
 
-    # Direct image link (.jpg, .png, .webp, .gif) ဆိုရင် ခလုတ်မမေးဘဲ တန်းဒေါင်းပေးမယ်
     if is_direct_image_url(url):
         status_msg = bot.reply_to(message, "⏳ ပုံကို ဒေါင်းလုဒ်ဆွဲနေပါတယ်... ခဏစောင့်ပါ။")
         threading.Thread(
@@ -478,7 +623,7 @@ def handle_callbacks(call):
         ).start()
 
 
-# ================= Photo Download စနစ် (Proxy Data လုံးဝမသုံးပါ) =================
+# ================= Photo Download စနစ် (Direct - Proxy မသုံးပါ) =================
 def download_image_file(img_url: str, dest_base: str) -> str | None:
     try:
         with requests.get(img_url, headers=BROWSER_HEADERS, timeout=15, stream=True, allow_redirects=True) as resp:
@@ -503,7 +648,7 @@ def download_image_file(img_url: str, dest_base: str) -> str | None:
 
             out_path = dest_base + ext
             total = 0
-            max_bytes = 15 * 1024 * 1024  # 15MB limit
+            max_bytes = 15 * 1024 * 1024
             with open(out_path, "wb") as f:
                 for chunk in resp.iter_content(chunk_size=65536):
                     if not chunk:
@@ -576,7 +721,6 @@ def download_and_send_photos(chat_id: int, user_id: int, msg_id: int, url: str):
     debug_notes = []
 
     try:
-        # 1. YouTube HD Thumbnail (Proxy မသုံးဘဲ i.ytimg.com ကနေ တိုက်ရိုက်ယူမယ်)
         if is_youtube_url(url):
             yt_id = extract_youtube_id(url)
             if yt_id:
@@ -587,13 +731,11 @@ def download_and_send_photos(chat_id: int, user_id: int, msg_id: int, url: str):
                         image_files.append(saved)
                         break
 
-        # 2. Direct Image URL စစ်မယ်
         if not image_files:
             saved = download_image_file(url, os.path.join(photo_dir, "01_direct"))
             if saved:
                 image_files.append(saved)
 
-        # 3. TikTok Photo Slideshow / Cover (Proxy မသုံးပါ)
         if not image_files and is_tiktok_url(url):
             try:
                 r = requests.get("https://www.tikwm.com/api/", params={"url": url}, headers=BROWSER_HEADERS, timeout=15)
@@ -613,7 +755,6 @@ def download_and_send_photos(chat_id: int, user_id: int, msg_id: int, url: str):
             except Exception as e:
                 debug_notes.append(f"tikwm: {str(e)[:80]}")
 
-        # 4. gallery-dl (Pinterest, Instagram, X/Twitter, Reddit, Facebook စသည် — Proxy မသုံးပါ)
         if not image_files and not is_youtube_url(url) and shutil.which("gallery-dl"):
             try:
                 res = subprocess.run(
@@ -645,7 +786,6 @@ def download_and_send_photos(chat_id: int, user_id: int, msg_id: int, url: str):
             except Exception as e:
                 debug_notes.append(f"gdl_err: {str(e)[:80]}")
 
-        # 5. yt-dlp Thumbnail Fallback (Non-YouTube — Proxy မသုံးပါ)
         if not image_files and not is_youtube_url(url):
             try:
                 opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
@@ -659,7 +799,6 @@ def download_and_send_photos(chat_id: int, user_id: int, msg_id: int, url: str):
             except Exception as e:
                 debug_notes.append(f"ytdlp_thumb: {str(e)[:80]}")
 
-        # 6. Webpage og:image Fallback
         if not image_files:
             og_img = extract_og_image(url)
             if og_img:
@@ -715,7 +854,7 @@ def build_ydl_opts(
     cookie_path: str | None,
     clients: list | None,
     logger: YtdlpLogger,
-    use_proxy: bool = False,
+    proxy_url: str | None = None,
 ) -> dict:
     opts = {
         "outtmpl": outtmpl,
@@ -724,15 +863,15 @@ def build_ydl_opts(
         "no_warnings": False,
         "logger": logger,
         "geo_bypass": True,
-        "source_address": "0.0.0.0",
     }
 
     if cookie_path:
         opts["cookiefile"] = cookie_path
 
-    # YouTube Link တွေတစ်ခုတည်းပဲ Proxy ဖြတ်မယ်
-    if use_proxy and PROXY_URL:
-        opts["proxy"] = PROXY_URL
+    if proxy_url:
+        opts["proxy"] = proxy_url
+    else:
+        opts["source_address"] = "0.0.0.0"
 
     if clients:
         opts["extractor_args"] = {"youtube": {"player_client": clients}}
@@ -780,16 +919,18 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
 
     cookie_lines = []
     strategies = []
+    yt_proxy = None
+    yt_proxy_label = "Direct"
 
     if is_yt:
+        yt_proxy, yt_proxy_label = get_youtube_proxy()
         cookie_lines, _ = load_cookie_lines()
         if cookie_lines:
-            strategies.append(("yt:web+cookies", True, None, True))
-            strategies.append(("yt:mweb+cookies", True, ["mweb", "web"], True))
-        strategies.append(("yt:android_vr", False, ["android_vr", "web"], True))
+            strategies.append(("yt:web+cookies", True, None, yt_proxy))
+            strategies.append(("yt:mweb+cookies", True, ["mweb", "web"], yt_proxy))
+        strategies.append(("yt:android_vr", False, ["android_vr", "web"], yt_proxy))
     else:
-        # TikTok / Facebook / Instagram စတဲ့ Non-YouTube Link တွေကို Proxy မသုံးဘဲ တိုက်ရိုက်ဒေါင်းမယ်
-        strategies.append(("direct", False, None, False))
+        strategies.append(("direct", False, None, None))
 
     info = None
     file_path = None
@@ -797,7 +938,7 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
     all_warnings = []
 
     try:
-        for label, use_cookies, clients, use_proxy in strategies:
+        for label, use_cookies, clients, active_proxy in strategies:
             logger = YtdlpLogger()
             try:
                 cleanup_temp_files(file_prefix)
@@ -816,7 +957,7 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
                     cookie_path,
                     clients,
                     logger,
-                    use_proxy=use_proxy,
+                    proxy_url=active_proxy,
                 )
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url, download=True)
@@ -851,7 +992,7 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
             combined_lower = combined.lower()
 
             if "429" in combined_lower or "too many requests" in combined_lower:
-                msg = "❌ YouTube က လက်ရှိ IP ကို ခဏကန့်သတ်ထားပါတယ် (HTTP 429)။ Proxy IP နောက်တစ်ခု ပြောင်းစမ်းကြည့်ပါ။"
+                msg = "❌ YouTube က လက်ရှိ WARP/Proxy IP ကို ခဏကန့်သတ်ထားပါတယ် (HTTP 429)။"
             elif "sign in to confirm" in combined_lower or "not a bot" in combined_lower:
                 msg = "❌ YouTube က Bot စစ်နေလို့ ဒေါင်းမရဖြစ်နေပါတယ်။ Cookies အသစ်လဲပေးဖို့ လိုပါတယ်။"
             else:
@@ -859,7 +1000,7 @@ def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: s
 
             if user_id in OWNER_IDS:
                 warn_block = "\n".join(all_warnings[:3]) if all_warnings else "None"
-                msg += f"\n\n🛠 Owner Debug (YT={is_yt}, Cookies={len(cookie_lines)}):\n"
+                msg += f"\n\n🛠 Owner Debug (YT={is_yt}, Proxy={yt_proxy_label}, Cookies={len(cookie_lines)}):\n"
                 msg += "\n".join(attempt_errors[:2])
                 msg += f"\n\n⚠️ Warnings:\n{warn_block[:350]}"
 
@@ -952,6 +1093,10 @@ def register_webhook():
 
 
 if __name__ == "__main__":
+    # Custom PROXY_URL မရှိရင် Cloudflare WARP ကို Background မှာ အလိုအလျောက် နှိုးမယ်
+    if not PROXY_URL:
+        threading.Thread(target=start_warp_proxy, daemon=True).start()
+
     port = int(os.getenv("PORT", 8080))
     if RENDER_URL:
         threading.Thread(target=register_webhook, daemon=True).start()
