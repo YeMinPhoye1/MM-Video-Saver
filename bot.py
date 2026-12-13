@@ -10,6 +10,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from urllib.parse import urlparse
@@ -21,6 +22,13 @@ import telebot
 from telebot.apihelper import ApiTelegramException
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 import yt_dlp
+
+# Render Logs ထဲမှာ Print တွေ ချက်ချင်းပေါ်အောင် Line Buffering ဖွင့်ထားမယ်
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
+except Exception:
+    pass
 
 try:
     from telethon import TelegramClient
@@ -39,19 +47,22 @@ try:
 except ImportError:
     HAS_FIREBASE = False
 
-# ================= Setting များ =================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-RAW_CHANNEL_ID = os.getenv("CHANNEL_ID", "@MelodyScript")
-CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/MelodyScript")
-RAW_OWNER_IDS = os.getenv("OWNER_IDS", "5573233402")
-RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+# ================= Setting များ (Render Environment မှ ဖတ်မည်) =================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+if not BOT_TOKEN:
+    raise RuntimeError("❌ BOT_TOKEN Environment Variable မထည့်ရသေးပါ!")
+
+RAW_CHANNEL_ID = os.getenv("CHANNEL_ID", "@MelodyScript").strip()
+CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/MelodyScript").strip()
+RAW_OWNER_IDS = os.getenv("OWNER_IDS", "5573233402").strip()
+RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
 PROXY_URL = os.getenv("PROXY_URL", "").strip()
 
 # Telethon (MTProto 2GB Upload)
 RAW_API_ID = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
 API_ID = int(RAW_API_ID) if RAW_API_ID.isdigit() else 0
-# ================================================
+# ==============================================================================
 
 try:
     CHANNEL_ID = int(RAW_CHANNEL_ID)
@@ -82,8 +93,13 @@ users_lock = threading.Lock()
 db_init_lock = threading.Lock()
 warp_lock = threading.Lock()
 telethon_init_lock = threading.Lock()
+webhook_lock = threading.Lock()
+broadcast_lock = threading.Lock()
 download_semaphore = threading.Semaphore(2)
+
 user_links = {}
+pending_broadcasts = {}
+broadcast_running = False
 
 warp_proc = None
 warp_proxy_url = None
@@ -93,14 +109,24 @@ telethon_loop = None
 telethon_client = None
 telethon_status_msg = "❌ API_ID/API_HASH မထည့်ရသေးပါ"
 
+webhook_status_msg = "⏳ Starting..."
+
 firestore_db = None
 db_status_msg = "⚠️ Local JSON (firebase.json မထည့်ရသေးပါ)"
 all_users = set()
 verified_users = set()
+blocked_users = set()
 total_downloads = 0
 
 
-def safe_edit_text(text: str, chat_id: int, msg_id: int, reply_markup=None, disable_web_page_preview: bool = False):
+def safe_edit_text(
+    text: str,
+    chat_id: int,
+    msg_id: int,
+    reply_markup=None,
+    disable_web_page_preview: bool = False,
+    parse_mode: str | None = None,
+):
     try:
         bot.edit_message_text(
             text,
@@ -108,9 +134,70 @@ def safe_edit_text(text: str, chat_id: int, msg_id: int, reply_markup=None, disa
             msg_id,
             reply_markup=reply_markup,
             disable_web_page_preview=disable_web_page_preview,
+            parse_mode=parse_mode,
         )
     except Exception:
         pass
+
+
+# ================= Auto-Retry & Auto-Heal Webhook Watchdog =================
+def set_webhook_with_retry(drop_pending: bool = False, max_attempts: int = 5) -> bool:
+    global webhook_status_msg
+    if not RENDER_URL:
+        webhook_status_msg = "💻 Local Polling"
+        return False
+
+    webhook_url = f"{RENDER_URL}{WEBHOOK_PATH}"
+    delays = [2, 5, 10, 15, 30]
+
+    with webhook_lock:
+        for attempt in range(max_attempts):
+            try:
+                bot.set_webhook(
+                    url=webhook_url,
+                    drop_pending_updates=drop_pending,
+                    max_connections=40,
+                )
+                webhook_status_msg = "✅ Active (Auto-Heal ON)"
+                print(f"✅ Webhook ချိတ်ဆက်ပြီးပါပြီ (Attempt {attempt + 1}): {RENDER_URL}/webhook/****")
+                return True
+            except Exception as e:
+                webhook_status_msg = f"⚠️ Retry {attempt + 1}: {str(e)[:60]}"
+                print(f"❌ Webhook Attempt {attempt + 1} Error: {e}")
+                if attempt < max_attempts - 1:
+                    time.sleep(delays[min(attempt, len(delays) - 1)])
+
+        webhook_status_msg = "❌ Failed (Watchdog retrying...)"
+        return False
+
+
+def webhook_watchdog_loop():
+    """Server Restart ကျလည်း Webhook မပြုတ်အောင် ၅ မိနစ်တစ်ခါ အလိုအလျောက် စစ်ပြီး ပြန်ချိတ်မယ်"""
+    global webhook_status_msg
+    time.sleep(2)
+    set_webhook_with_retry(drop_pending=False, max_attempts=5)
+
+    expected_url = f"{RENDER_URL}{WEBHOOK_PATH}"
+
+    while True:
+        time.sleep(300)  # 5 minutes
+        try:
+            info = bot.get_webhook_info()
+            if info.url != expected_url:
+                print("⚠️ Webhook ပြုတ်နေသည်ကို တွေ့ရှိရသဖြင့် အလိုအလျောက် ပြန်ချိတ်နေပါသည်...")
+                set_webhook_with_retry(drop_pending=False, max_attempts=3)
+            elif info.last_error_message:
+                err_short = str(info.last_error_message)[:60]
+                webhook_status_msg = f"⚠️ Active (Last err: {err_short})"
+                # Pending update တွေ တစ်နေရင် Webhook ပြန် Refresh လုပ်ပေးမယ်
+                if (info.pending_update_count or 0) > 0:
+                    print(f"⚠️ Webhook pending={info.pending_update_count}, err={err_short} -> Re-registering...")
+                    set_webhook_with_retry(drop_pending=False, max_attempts=2)
+            else:
+                webhook_status_msg = "✅ Active (Auto-Heal ON)"
+        except Exception as e:
+            print(f"[Webhook Watchdog Error]: {e}")
+            set_webhook_with_retry(drop_pending=False, max_attempts=2)
 
 
 # ================= Firebase Firestore Database =================
@@ -156,6 +243,31 @@ def load_firebase_cred_dict() -> tuple[dict | None, str]:
     return None, "None"
 
 
+def sync_users_from_firestore(client) -> int:
+    loaded_all = set()
+    loaded_verified = set()
+    loaded_blocked = set()
+
+    for doc in client.collection("bot_users").stream():
+        data = doc.to_dict() or {}
+        uid = data.get("user_id")
+        if uid is None and doc.id.isdigit():
+            uid = int(doc.id)
+        if isinstance(uid, int):
+            loaded_all.add(uid)
+            if data.get("verified", True):
+                loaded_verified.add(uid)
+            if data.get("blocked", False):
+                loaded_blocked.add(uid)
+
+    with users_lock:
+        all_users.update(loaded_all)
+        verified_users.update(loaded_verified)
+        blocked_users.clear()
+        blocked_users.update(loaded_blocked)
+        return len(all_users)
+
+
 def init_database() -> bool:
     global firestore_db, db_status_msg, total_downloads
 
@@ -178,34 +290,19 @@ def init_database() -> bool:
                 firebase_admin.initialize_app(cred)
 
             client = firestore.client()
+            user_count = sync_users_from_firestore(client)
 
-            # Firestore မှ သိမ်းထားပြီးသား User အားလုံးကို RAM ထဲ ပြန်ဆွဲတင်မယ်
-            loaded_all = set()
-            loaded_verified = set()
-            for doc in client.collection("bot_users").stream():
-                data = doc.to_dict() or {}
-                uid = data.get("user_id")
-                if uid is None and doc.id.isdigit():
-                    uid = int(doc.id)
-                if isinstance(uid, int):
-                    loaded_all.add(uid)
-                    if data.get("verified", True):
-                        loaded_verified.add(uid)
-
-            # စုစုပေါင်း Download အရေအတွက် ဖတ်မယ်
             stats_doc = client.collection("bot_meta").document("stats").get()
             loaded_downloads = 0
             if stats_doc.exists:
                 loaded_downloads = int((stats_doc.to_dict() or {}).get("total_downloads", 0))
 
             with users_lock:
-                all_users.update(loaded_all)
-                verified_users.update(loaded_verified)
                 total_downloads = max(total_downloads, loaded_downloads)
 
             firestore_db = client
             db_status_msg = f"✅ Firebase Firestore ({src})"
-            print(f"✅ Firebase Firestore ချိတ်ဆက်ပြီးပါပြီ (Users: {len(all_users)}, Downloads: {total_downloads})")
+            print(f"✅ Firebase Firestore ချိတ်ဆက်ပြီးပါပြီ (Users: {user_count}, Downloads: {total_downloads})")
             return True
 
         except Exception as e:
@@ -225,6 +322,7 @@ def _write_user_to_firestore(user_id: int, username: str, first_name: str, verif
             "username": username,
             "first_name": first_name,
             "verified": verified,
+            "blocked": False,
             "last_seen": now_iso,
         }
         if not doc_ref.get().exists:
@@ -233,6 +331,19 @@ def _write_user_to_firestore(user_id: int, username: str, first_name: str, verif
         doc_ref.set(payload, merge=True)
     except Exception as e:
         print(f"[Firestore User Save Error]: {e}")
+
+
+def mark_user_blocked(user_id: int):
+    with users_lock:
+        blocked_users.add(user_id)
+    if firestore_db is not None:
+        try:
+            firestore_db.collection("bot_users").document(str(user_id)).set(
+                {"blocked": True, "blocked_at": datetime.now(timezone.utc).isoformat()},
+                merge=True,
+            )
+        except Exception:
+            pass
 
 
 def save_user_record(user, verified: bool = False):
@@ -244,11 +355,15 @@ def save_user_record(user, verified: bool = False):
     with users_lock:
         is_new = user_id not in all_users
         newly_verified = verified and (user_id not in verified_users)
+        was_blocked = user_id in blocked_users
         if is_new:
             all_users.add(user_id)
             should_sync = True
         if newly_verified:
             verified_users.add(user_id)
+            should_sync = True
+        if was_blocked:
+            blocked_users.discard(user_id)
             should_sync = True
 
     if not should_sync:
@@ -274,7 +389,7 @@ def _increment_download_firestore(user_id: int):
             merge=True,
         )
         firestore_db.collection("bot_users").document(str(user_id)).set(
-            {"downloads": firestore.Increment(1), "last_seen": now_iso},
+            {"downloads": firestore.Increment(1), "last_seen": now_iso, "blocked": False},
             merge=True,
         )
     except Exception as e:
@@ -539,13 +654,15 @@ def start_warp_proxy() -> bool:
             return False
 
 
-def get_youtube_proxy() -> tuple[str | None, str]:
+def get_youtube_proxy(auto_start: bool = True) -> tuple[str | None, str]:
     if PROXY_URL:
         return PROXY_URL, "Custom PROXY_URL"
-    if not (warp_proc and warp_proc.poll() is None and warp_proxy_url):
-        start_warp_proxy()
-    if warp_proxy_url:
+    if warp_proc and warp_proc.poll() is None and warp_proxy_url:
         return warp_proxy_url, "Cloudflare WARP"
+    if auto_start:
+        start_warp_proxy()
+        if warp_proxy_url:
+            return warp_proxy_url, "Cloudflare WARP"
     return None, "None"
 
 
@@ -660,6 +777,8 @@ def is_user_allowed(user) -> bool:
         save_user_record(user, verified=True)
         return True
     if user_id in verified_users:
+        if user_id in blocked_users:
+            save_user_record(user, verified=True)
         return True
     try:
         member = bot.get_chat_member(CHANNEL_ID, user_id)
@@ -721,6 +840,181 @@ def build_audio_quality_menu(link_id: str) -> InlineKeyboardMarkup:
     return markup
 
 
+# ================= Broadcast System (Owner Only) =================
+def run_broadcast_job(owner_chat_id: int, status_msg_id: int, job: dict):
+    global broadcast_running
+
+    with broadcast_lock:
+        if broadcast_running:
+            safe_edit_text("⚠️ အခြား Broadcast တစ်ခု ပို့နေဆဲဖြစ်ပါတယ်။ ပြီးမှ ထပ်စမ်းပါ။", owner_chat_id, status_msg_id)
+            return
+        broadcast_running = True
+
+    start_ts = time.time()
+    sent_count = 0
+    blocked_count = 0
+    failed_count = 0
+
+    try:
+        if firestore_db is not None:
+            try:
+                sync_users_from_firestore(firestore_db)
+            except Exception as e:
+                print(f"[Broadcast Sync Error]: {e}")
+
+        with users_lock:
+            targets = sorted(uid for uid in all_users if uid not in blocked_users)
+
+        total_targets = len(targets)
+        if total_targets == 0:
+            safe_edit_text("⚠️ ပို့စရာ Active User မရှိသေးပါ။", owner_chat_id, status_msg_id)
+            return
+
+        safe_edit_text(
+            f"📣 Broadcast စတင်ပို့နေပါပြီ...\n• စုစုပေါင်း Target: {total_targets} ဦး",
+            owner_chat_id,
+            status_msg_id,
+        )
+
+        last_update = time.time()
+
+        for idx, uid in enumerate(targets, start=1):
+            for attempt in range(2):
+                try:
+                    if job["type"] == "copy":
+                        bot.copy_message(uid, job["from_chat_id"], job["message_id"])
+                    else:
+                        bot.send_message(uid, job["text"])
+                    sent_count += 1
+                    break
+                except ApiTelegramException as e:
+                    err_str = str(e).lower()
+                    if e.error_code == 429 and attempt == 0:
+                        retry_after = 5
+                        try:
+                            retry_after = int(e.result_json.get("parameters", {}).get("retry_after", 5))
+                        except Exception:
+                            pass
+                        time.sleep(min(retry_after, 60) + 1)
+                        continue
+                    elif (
+                        e.error_code == 403
+                        or "blocked" in err_str
+                        or "deactivated" in err_str
+                        or "chat not found" in err_str
+                    ):
+                        blocked_count += 1
+                        mark_user_blocked(uid)
+                        break
+                    else:
+                        failed_count += 1
+                        print(f"[Broadcast Error uid={uid}]: {e}")
+                        break
+                except Exception as e:
+                    failed_count += 1
+                    print(f"[Broadcast Unexpected uid={uid}]: {e}")
+                    break
+
+            time.sleep(0.05)  # ~20 msg/sec (Telegram Safe Rate Limit)
+
+            now = time.time()
+            if idx % 25 == 0 or (now - last_update >= 4.0 and idx < total_targets):
+                last_update = now
+                pct = int(idx * 100 / total_targets)
+                safe_edit_text(
+                    f"📣 Broadcast ပို့နေပါတယ်... ({pct}%)\n"
+                    f"• တိုးတက်မှု: {idx} / {total_targets}\n"
+                    f"• ✅ ပို့ပြီး: {sent_count} | 🚫 Block: {blocked_count} | ❌ Error: {failed_count}",
+                    owner_chat_id,
+                    status_msg_id,
+                )
+
+        elapsed = int(time.time() - start_ts)
+        safe_edit_text(
+            f"✅ Broadcast ပို့ခြင်း ပြီးဆုံးပါပြီ!\n\n"
+            f"• စုစုပေါင်း Target: {total_targets} ဦး\n"
+            f"• ✅ အောင်မြင်: {sent_count} ဦး\n"
+            f"• 🚫 Block / Deactivated: {blocked_count} ဦး\n"
+            f"• ❌ မအောင်မြင်: {failed_count} ဦး\n"
+            f"• ⏱ ကြာချိန်: {elapsed} စက္ကန့်",
+            owner_chat_id,
+            status_msg_id,
+        )
+    finally:
+        with broadcast_lock:
+            broadcast_running = False
+
+
+@bot.message_handler(commands=["broadcast"])
+def handle_broadcast_cmd(message):
+    if message.from_user.id not in OWNER_IDS:
+        return
+
+    if broadcast_running:
+        bot.reply_to(message, "⚠️ လက်ရှိ Broadcast တစ်ခု ပို့နေဆဲဖြစ်ပါတယ်။ ပြီးမှ ထပ်လုပ်ပါ။")
+        return
+
+    job = None
+    preview_label = ""
+
+    if message.reply_to_message:
+        job = {
+            "type": "copy",
+            "from_chat_id": message.chat.id,
+            "message_id": message.reply_to_message.message_id,
+        }
+        preview_label = "Reply ပြန်ထားသော Message (ပုံ/ဗီဒီယို/စာ/ခလုတ် အတိုင်း)"
+    else:
+        parts = (message.text or "").split(None, 1)
+        if len(parts) > 1 and parts[1].strip():
+            text_to_send = parts[1].strip()
+            job = {"type": "text", "text": text_to_send}
+            preview_label = f"စာသား: {text_to_send[:120]}"
+
+    if not job:
+        bot.reply_to(
+            message,
+            "📣 **Broadcast အသုံးပြုနည်း**\n\n"
+            "၁။ **စာသားပို့ရန်:**\n"
+            "`/broadcast မင်္ဂလာပါ ကြော်ငြာစာသား...`\n\n"
+            "၂။ **ပုံ / ဗီဒီယို / Channel Post ပို့ရန် (အကောင်းဆုံး):**\n"
+            "အရင်ဆုံး Bot ဆီ ပုံ (သို့) ကြော်ငြာ Post ကို ပို့လိုက်ပါ။ ပြီးရင် အဲ့ဒီ Post ကို **Reply** ပြန်ပြီး `/broadcast` လို့ ရေးပို့ပါ။",
+            parse_mode="Markdown",
+        )
+        return
+
+    if firestore_db is not None:
+        try:
+            sync_users_from_firestore(firestore_db)
+        except Exception:
+            pass
+
+    with users_lock:
+        active_count = len([uid for uid in all_users if uid not in blocked_users])
+
+    bc_id = uuid.uuid4().hex[:8]
+    pending_broadcasts[bc_id] = job
+    if len(pending_broadcasts) > 20:
+        pending_broadcasts.pop(next(iter(pending_broadcasts)))
+
+    markup = InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        InlineKeyboardButton(f"✅ ပို့မယ် ({active_count} ဦး)", callback_data=f"bc|confirm|{bc_id}"),
+        InlineKeyboardButton("❌ ဖျက်သိမ်းမယ်", callback_data=f"bc|cancel|{bc_id}"),
+    )
+
+    bot.reply_to(
+        message,
+        f"📣 **Broadcast အတည်ပြုရန်**\n\n"
+        f"• ပို့မည့်အကြောင်းအရာ: {preview_label}\n"
+        f"• Active Users: {active_count} ဦး\n\n"
+        f"အားလုံးဆီ ပို့မှာ သေချာပါသလား?",
+        reply_markup=markup,
+        parse_mode="Markdown",
+    )
+
+
+# ================= Owner & Basic Commands =================
 @bot.message_handler(commands=["myid"])
 def send_my_id(message):
     bot.reply_to(message, f"🆔 သင့် Telegram User ID: `{message.from_user.id}`", parse_mode="Markdown")
@@ -730,27 +1024,30 @@ def send_my_id(message):
 def send_stats(message):
     if message.from_user.id not in OWNER_IDS:
         return
-    if firestore_db is None and HAS_FIREBASE:
-        init_database()
-    if API_ID and API_HASH and telethon_client is None:
-        ensure_telethon_ready()
-    mode_str = "Webhook (No 409)" if RENDER_URL else "Local Polling"
+    # /stats ဘယ်တော့မှ မတစ်အောင် Blocking call တွေ မခေါ်ဘဲ လက်ရှိ Status ကို ချက်ချင်းပြမယ်
+    mode_str = f"Webhook ({webhook_status_msg})" if RENDER_URL else "Local Polling"
     has_ffmpeg = "✅" if shutil.which("ffmpeg") else "❌"
     has_deno = "✅" if shutil.which("deno") else "❌"
     has_gdl = "✅" if shutil.which("gallery-dl") else "❌"
     cookie_lines, cookie_src = load_cookie_lines()
     cookie_status = f"✅ ({len(cookie_lines)} lines / {cookie_src})" if cookie_lines else f"❌ ({cookie_src})"
-    yt_proxy, yt_proxy_label = get_youtube_proxy()
-    proxy_status = f"✅ {yt_proxy_label} (YouTube Only)" if yt_proxy else "❌ None"
+    yt_proxy, yt_proxy_label = get_youtube_proxy(auto_start=False)
+    proxy_status = f"✅ {yt_proxy_label} (YouTube Only)" if yt_proxy else "⏳ Standby"
     ytdlp_ver = getattr(yt_dlp.version, "__version__", "unknown")
+
+    with users_lock:
+        total_u = len(all_users)
+        verified_u = len(verified_users)
+        blocked_u = len(blocked_users)
+        dl_count = total_downloads
 
     bot.reply_to(
         message,
         f"📊 Bot Status\n"
         f"• Mode: {mode_str}\n"
         f"• Database: {db_status_msg}\n"
-        f"• Users: {len(all_users)} ဦး (Verified: {len(verified_users)})\n"
-        f"• Total Downloads: {total_downloads}\n"
+        f"• Users: {total_u} ဦး (Verified: {verified_u} | Blocked: {blocked_u})\n"
+        f"• Total Downloads: {dl_count}\n"
         f"• yt-dlp: {ytdlp_ver}\n"
         f"• FFmpeg: {has_ffmpeg} | Deno: {has_deno} | gallery-dl: {has_gdl}\n"
         f"• Telethon (2GB): {telethon_status_msg}\n"
@@ -767,7 +1064,7 @@ def yt_diagnostic(message):
     status_msg = bot.reply_to(message, "🔍 YouTube + Cloudflare WARP ချိတ်ဆက်မှုကို စစ်ဆေးနေပါတယ်...")
 
     def run_check():
-        yt_proxy, yt_proxy_label = get_youtube_proxy()
+        yt_proxy, yt_proxy_label = get_youtube_proxy(auto_start=True)
 
         proxy_http_status = ""
         try:
@@ -818,6 +1115,7 @@ def yt_diagnostic(message):
         report = (
             f"🧪 YouTube Diagnostic\n"
             f"• yt-dlp: {ytdlp_ver} | Deno: {has_deno}\n"
+            f"• Webhook: {webhook_status_msg}\n"
             f"• Database: {db_status_msg}\n"
             f"• Telethon (2GB): {telethon_status_msg}\n"
             f"• WARP: {warp_status_msg}\n"
@@ -900,6 +1198,33 @@ def handle_callbacks(call):
         return
 
     parts = call.data.split("|")
+
+    # Broadcast Confirm / Cancel Callbacks (Owner Only)
+    if parts[0] == "bc" and len(parts) == 3:
+        if user_id not in OWNER_IDS:
+            bot.answer_callback_query(call.id, "⛔ Owner သာ အသုံးပြုနိုင်ပါသည်။", show_alert=True)
+            return
+
+        _, action, bc_id = parts
+        job = pending_broadcasts.pop(bc_id, None)
+        if not job:
+            bot.answer_callback_query(call.id, "⚠️ Broadcast သက်တမ်းကုန်သွားပါပြီ။", show_alert=True)
+            safe_edit_text("⚠️ Broadcast သက်တမ်းကုန်သွားပါပြီ။ `/broadcast` ကို ပြန်လုပ်ပါ။", chat_id, msg_id)
+            return
+
+        if action == "cancel":
+            bot.answer_callback_query(call.id, "❌ ဖျက်သိမ်းလိုက်ပါပြီ။")
+            safe_edit_text("❌ Broadcast ကို ဖျက်သိမ်းလိုက်ပါပြီ။", chat_id, msg_id)
+            return
+
+        if action == "confirm":
+            bot.answer_callback_query(call.id, "🚀 Broadcast စတင်နေပါပြီ!")
+            threading.Thread(
+                target=run_broadcast_job,
+                args=(chat_id, msg_id, job),
+                daemon=True,
+            ).start()
+            return
 
     if parts[0] == "menu" and len(parts) == 3:
         _, action, link_id = parts
@@ -1295,7 +1620,7 @@ def download_and_send(
         yt_proxy_label = "Direct"
 
         if is_yt:
-            yt_proxy, yt_proxy_label = get_youtube_proxy()
+            yt_proxy, yt_proxy_label = get_youtube_proxy(auto_start=True)
             cookie_lines, _ = load_cookie_lines()
             if cookie_lines:
                 strategies.append(("yt:web+cookies", True, None, yt_proxy))
@@ -1483,9 +1808,16 @@ def download_and_send(
 # --- Render Webhook + Health Check Server ---
 class BotHTTPHandler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/fixwebhook" and RENDER_URL:
+            ok = set_webhook_with_retry(drop_pending=False, max_attempts=2)
+            self.send_response(200 if ok else 500)
+            self.end_headers()
+            self.wfile.write(f"Webhook Status: {webhook_status_msg}\n".encode("utf-8"))
+            return
+
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"Bot is running!")
+        self.wfile.write(f"Bot is running! ({webhook_status_msg})".encode("utf-8"))
 
     def do_HEAD(self):
         self.send_response(200)
@@ -1514,16 +1846,6 @@ class BotHTTPHandler(BaseHTTPRequestHandler):
         return
 
 
-def register_webhook():
-    time.sleep(2)
-    webhook_url = f"{RENDER_URL}{WEBHOOK_PATH}"
-    try:
-        bot.set_webhook(url=webhook_url, drop_pending_updates=True)
-        print(f"✅ Webhook ချိတ်ဆက်ပြီးပါပြီ: {RENDER_URL}/webhook/****")
-    except Exception as e:
-        print(f"❌ Webhook Error: {e}")
-
-
 if __name__ == "__main__":
     threading.Thread(target=init_database, daemon=True).start()
     if not PROXY_URL:
@@ -1533,7 +1855,7 @@ if __name__ == "__main__":
 
     port = int(os.getenv("PORT", 8080))
     if RENDER_URL:
-        threading.Thread(target=register_webhook, daemon=True).start()
+        threading.Thread(target=webhook_watchdog_loop, daemon=True).start()
         print(f"🚀 Webhook Server စတင်နေပါပြီ (Port {port})...")
         ThreadingHTTPServer(("0.0.0.0", port), BotHTTPHandler).serve_forever()
     else:
