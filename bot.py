@@ -1,3 +1,4 @@
+import asyncio
 import base64
 from contextlib import ExitStack
 import hashlib
@@ -10,8 +11,6 @@ import socket
 import subprocess
 import threading
 import time
-import urllib.error
-import urllib.request
 from urllib.parse import urlparse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,6 +21,15 @@ from telebot.apihelper import ApiTelegramException
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 import yt_dlp
 
+try:
+    from telethon import TelegramClient
+    from telethon.sessions import MemorySession
+    from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo, InputPeerUser
+
+    HAS_TELETHON = True
+except ImportError:
+    HAS_TELETHON = False
+
 # ================= Setting များ =================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 RAW_CHANNEL_ID = os.getenv("CHANNEL_ID", "@MelodyScript")
@@ -29,6 +37,11 @@ CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/MelodyScript")
 RAW_OWNER_IDS = os.getenv("OWNER_IDS", "5573233402")
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 PROXY_URL = os.getenv("PROXY_URL", "").strip()
+
+# Telethon (MTProto 2GB Upload) အတွက် my.telegram.org မှ ရသော API_ID & API_HASH
+RAW_API_ID = os.getenv("API_ID", "").strip()
+API_HASH = os.getenv("API_HASH", "").strip()
+API_ID = int(RAW_API_ID) if RAW_API_ID.isdigit() else 0
 # ================================================
 
 try:
@@ -58,11 +71,160 @@ IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 
 users_lock = threading.Lock()
 warp_lock = threading.Lock()
+telethon_init_lock = threading.Lock()
+# Render Free RAM (512MB) မပြည့်အောင် တစ်ပြိုင်နက် Download 2 ခုပဲ ခွင့်ပြုမယ်
+download_semaphore = threading.Semaphore(2)
 user_links = {}
 
 warp_proc = None
 warp_proxy_url = None
 warp_status_msg = "⏳ Starting..."
+
+telethon_loop = None
+telethon_client = None
+telethon_status_msg = "❌ API_ID/API_HASH မထည့်ရသေးပါ"
+
+
+def safe_edit_text(text: str, chat_id: int, msg_id: int, reply_markup=None, disable_web_page_preview: bool = False):
+    try:
+        bot.edit_message_text(
+            text,
+            chat_id,
+            msg_id,
+            reply_markup=reply_markup,
+            disable_web_page_preview=disable_web_page_preview,
+        )
+    except Exception:
+        pass
+
+
+# ================= Telethon (MTProto 2GB Upload) =================
+def _start_telethon_loop():
+    global telethon_loop
+    telethon_loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(telethon_loop)
+    telethon_loop.run_forever()
+
+
+def ensure_telethon_ready() -> bool:
+    global telethon_client, telethon_status_msg
+
+    if not HAS_TELETHON:
+        telethon_status_msg = "❌ telethon library မရှိပါ"
+        return False
+    if not API_ID or not API_HASH:
+        telethon_status_msg = "❌ API_ID/API_HASH မထည့်ရသေးပါ"
+        return False
+
+    with telethon_init_lock:
+        if telethon_client is not None and telethon_client.is_connected():
+            return True
+
+        if telethon_loop is None:
+            t = threading.Thread(target=_start_telethon_loop, daemon=True)
+            t.start()
+            for _ in range(30):
+                if telethon_loop is not None and telethon_loop.is_running():
+                    break
+                time.sleep(0.1)
+
+        async def _connect():
+            # receive_updates=False ထားမှ pyTelegramBotAPI Webhook နဲ့ လုံးဝမတိုက်ပါဘူး
+            client = TelegramClient(
+                MemorySession(),
+                API_ID,
+                API_HASH,
+                receive_updates=False,
+                flood_sleep_threshold=60,
+            )
+            await client.start(bot_token=BOT_TOKEN)
+            return client
+
+        try:
+            fut = asyncio.run_coroutine_threadsafe(_connect(), telethon_loop)
+            telethon_client = fut.result(timeout=30)
+            telethon_status_msg = "✅ Active (Up to 2GB)"
+            print("✅ Telethon MTProto Client ချိတ်ဆက်ပြီးပါပြီ (2GB Ready)")
+            return True
+        except Exception as e:
+            telethon_status_msg = f"❌ Error: {str(e)[:60]}"
+            print(f"[Telethon Init Error]: {e}")
+            telethon_client = None
+            return False
+
+
+def upload_via_telethon(
+    chat_id: int,
+    username: str | None,
+    msg_id: int,
+    file_path: str,
+    mode: str,
+    caption: str,
+    info: dict | None,
+):
+    if not ensure_telethon_ready():
+        raise RuntimeError(telethon_status_msg)
+
+    file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
+    last_edit = [0.0]
+
+    def progress_cb(current: int, total: int):
+        now = time.time()
+        if total <= 0 or (now - last_edit[0] < 4.0 and current < total):
+            return
+        last_edit[0] = now
+        pct = min(int(current * 100 / total), 100)
+        done_mb = current / (1024 * 1024)
+        text = f"📤 Telegram ပေါ် တင်နေပါတယ် (MTProto)... {pct}% ({done_mb:.1f} / {file_size_mb:.1f} MB)"
+        threading.Thread(target=safe_edit_text, args=(text, chat_id, msg_id), daemon=True).start()
+
+    async def _send():
+        # Target User Entity ရှာမယ် (Username ရှိရင် အရင်သုံးမယ်၊ မရှိရင် InputPeerUser fallback)
+        entity = None
+        if username:
+            try:
+                entity = await telethon_client.get_input_entity(username)
+            except Exception:
+                entity = None
+        if entity is None:
+            try:
+                entity = await telethon_client.get_input_entity(chat_id)
+            except Exception:
+                entity = InputPeerUser(chat_id, 0)
+
+        duration = int((info or {}).get("duration") or 0)
+        width = int((info or {}).get("width") or 0)
+        height = int((info or {}).get("height") or 0)
+        title = ((info or {}).get("title") or "Media")[:64]
+        performer = ((info or {}).get("uploader") or "Unknown")[:64]
+
+        attributes = []
+        if mode == "mp3":
+            attributes.append(DocumentAttributeAudio(duration=duration, title=title, performer=performer))
+        else:
+            if width > 0 and height > 0:
+                attributes.append(
+                    DocumentAttributeVideo(
+                        duration=duration,
+                        w=width,
+                        h=height,
+                        supports_streaming=True,
+                    )
+                )
+
+        # part_size_kb=512 က Upload speed အမြန်ဆုံးဖြစ်စေပါတယ်
+        await telethon_client.send_file(
+            entity,
+            file_path,
+            caption=caption,
+            supports_streaming=(mode != "mp3"),
+            attributes=attributes or None,
+            part_size_kb=512,
+            progress_callback=progress_cb,
+        )
+
+    fut = asyncio.run_coroutine_threadsafe(_send(), telethon_loop)
+    fut.result(timeout=900)
 
 
 # ================= Cloudflare WARP (wireproxy) =================
@@ -93,7 +255,6 @@ def start_warp_proxy() -> bool:
             wg_profile = os.path.join(WARP_DIR, "wgcf-profile.conf")
             wireproxy_conf = os.path.join(WARP_DIR, "wireproxy.conf")
 
-            # Secret File မှာ ကိုယ်ပိုင် wgcf-profile.conf ထည့်ထားရင် အဲ့ဒါသုံးမယ်
             if os.path.exists("/etc/secrets/wgcf-profile.conf"):
                 shutil.copy("/etc/secrets/wgcf-profile.conf", wg_profile)
             elif not os.path.exists(wg_profile):
@@ -122,7 +283,6 @@ def start_warp_proxy() -> bool:
                     print(warp_status_msg)
                     return False
 
-            # Docker IPv4-only မှာ ချိတ်ရလွယ်အောင် IPv4 Endpoint ပြောင်းမယ်
             with open(wg_profile, "r", encoding="utf-8") as f:
                 profile_text = f.read()
             profile_text = profile_text.replace("engage.cloudflareclient.com:2408", "162.159.192.1:2408")
@@ -189,7 +349,6 @@ def start_warp_proxy() -> bool:
 
 
 def get_youtube_proxy() -> tuple[str | None, str]:
-    """PROXY_URL ထည့်ထားရင် အဲ့ဒါသုံးမယ်၊ မထည့်ထားရင် Cloudflare WARP ကို အလိုအလျောက်သုံးမယ်"""
     if PROXY_URL:
         return PROXY_URL, "Custom PROXY_URL"
     if not (warp_proc and warp_proc.poll() is None and warp_proxy_url):
@@ -396,6 +555,8 @@ def send_my_id(message):
 def send_stats(message):
     if message.from_user.id not in OWNER_IDS:
         return
+    if API_ID and API_HASH and telethon_client is None:
+        ensure_telethon_ready()
     mode_str = "Webhook (No 409)" if RENDER_URL else "Local Polling"
     has_ffmpeg = "✅" if shutil.which("ffmpeg") else "❌"
     has_deno = "✅" if shutil.which("deno") else "❌"
@@ -413,6 +574,7 @@ def send_stats(message):
         f"• yt-dlp: {ytdlp_ver}\n"
         f"• Users: {len(verified_users)} ဦး\n"
         f"• FFmpeg: {has_ffmpeg} | Deno: {has_deno} | gallery-dl: {has_gdl}\n"
+        f"• Telethon (2GB): {telethon_status_msg}\n"
         f"• WARP: {warp_status_msg}\n"
         f"• Active YT Proxy: {proxy_status}\n"
         f"• Cookies: {cookie_status}",
@@ -452,6 +614,7 @@ def yt_diagnostic(message):
                 "no_warnings": False,
                 "logger": logger,
                 "skip_download": True,
+                "socket_timeout": 15,
             }
             if cookie_path:
                 opts["cookiefile"] = cookie_path
@@ -476,6 +639,7 @@ def yt_diagnostic(message):
         report = (
             f"🧪 YouTube Diagnostic\n"
             f"• yt-dlp: {ytdlp_ver} | Deno: {has_deno}\n"
+            f"• Telethon (2GB): {telethon_status_msg}\n"
             f"• WARP: {warp_status_msg}\n"
             f"• Active Proxy: {yt_proxy_label}\n"
             f"• Proxy HTTP: {proxy_http_status}\n"
@@ -483,7 +647,7 @@ def yt_diagnostic(message):
             f"• Extract: {ydl_result}\n\n"
             f"⚠️ Warnings:\n{warn_text[:500]}"
         )
-        bot.edit_message_text(report, message.chat.id, status_msg.message_id, disable_web_page_preview=True)
+        safe_edit_text(report, message.chat.id, status_msg.message_id, disable_web_page_preview=True)
 
     threading.Thread(target=run_check, daemon=True).start()
 
@@ -538,13 +702,14 @@ def handle_link(message):
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callbacks(call):
     user_id = call.from_user.id
+    username = call.from_user.username
     chat_id = call.message.chat.id
     msg_id = call.message.message_id
 
     if call.data == "check_sub":
         if is_user_allowed(user_id):
             bot.answer_callback_query(call.id, "✅ အတည်ပြုပြီးပါပြီ!")
-            bot.edit_message_text(
+            safe_edit_text(
                 "✅ အကောင့်ကို မှတ်ထားပြီးပါပြီ! နောက်တစ်ခါ ထပ် Join စရာမလိုတော့ပါဘူး။\n\n"
                 "အခု Video သို့မဟုတ် Photo Link တစ်ခုခု ပို့ပြီး စတင်ဒေါင်းနိုင်ပါပြီ။",
                 chat_id,
@@ -560,13 +725,14 @@ def handle_callbacks(call):
         _, action, link_id = parts
         if link_id not in user_links:
             bot.answer_callback_query(call.id, "⚠️ Link သက်တမ်းကုန်သွားပါပြီ။", show_alert=True)
-            bot.edit_message_text("⚠️ Link သက်တမ်းကုန်သွားလို့ Link ကို ပြန်ပို့ပေးပါ။", chat_id, msg_id)
+            safe_edit_text("⚠️ Link သက်တမ်းကုန်သွားလို့ Link ကို ပြန်ပို့ပေးပါ။", chat_id, msg_id)
             return
 
         bot.answer_callback_query(call.id)
         if action == "video":
+            limit_note = "2GB အထိ ရပါတယ်" if (API_ID and API_HASH) else "Limit: 50MB"
             bot.edit_message_text(
-                "🎬 **Video Quality** ရွေးချယ်ပါ (Telegram Limit: 50MB):",
+                f"🎬 **Video Quality** ရွေးချယ်ပါ ({limit_note}):",
                 chat_id,
                 msg_id,
                 reply_markup=build_video_quality_menu(link_id),
@@ -599,13 +765,13 @@ def handle_callbacks(call):
         url = user_links.get(link_id)
         if not url:
             bot.answer_callback_query(call.id, "⚠️ Link သက်တမ်းကုန်သွားပါပြီ။", show_alert=True)
-            bot.edit_message_text("⚠️ Link သက်တမ်းကုန်သွားလို့ Link ကို ပြန်ပို့ပေးပါ။", chat_id, msg_id)
+            safe_edit_text("⚠️ Link သက်တမ်းကုန်သွားလို့ Link ကို ပြန်ပို့ပေးပါ။", chat_id, msg_id)
             return
 
         bot.answer_callback_query(call.id)
 
         if mode == "photo":
-            bot.edit_message_text("⏳ ပုံကို ဒေါင်းလုဒ်ဆွဲနေပါတယ်... ခဏစောင့်ပါ။", chat_id, msg_id)
+            safe_edit_text("⏳ ပုံကို ဒေါင်းလုဒ်ဆွဲနေပါတယ်... ခဏစောင့်ပါ။", chat_id, msg_id)
             threading.Thread(
                 target=download_and_send_photos,
                 args=(chat_id, user_id, msg_id, url),
@@ -614,11 +780,11 @@ def handle_callbacks(call):
             return
 
         label = f"MP3 ({quality}kbps)" if mode == "mp3" else f"Video ({quality}p)"
-        bot.edit_message_text(f"⏳ {label} ကို ဒေါင်းလုဒ်ဆွဲနေပါတယ်... ခဏစောင့်ပါ။", chat_id, msg_id)
+        safe_edit_text(f"⏳ {label} ကို စတင်ချိတ်ဆက်နေပါတယ်... ခဏစောင့်ပါ။", chat_id, msg_id)
 
         threading.Thread(
             target=download_and_send,
-            args=(chat_id, user_id, msg_id, url, mode, quality, link_id),
+            args=(chat_id, user_id, username, msg_id, url, mode, quality, link_id),
             daemon=True,
         ).start()
 
@@ -810,12 +976,14 @@ def download_and_send_photos(chat_id: int, user_id: int, msg_id: int, url: str):
             msg = "❌ ဒီ Link ထဲမှာ ဒေါင်းလို့ရမယ့် ပုံရှာမတွေ့ပါ (Private Post ဖြစ်နေနိုင်ပါတယ်)။"
             if user_id in OWNER_IDS and debug_notes:
                 msg += "\n\n🛠 Owner Debug:\n" + "\n".join(debug_notes[:3])
-            bot.edit_message_text(msg, chat_id, msg_id, disable_web_page_preview=True)
+            safe_edit_text(msg, chat_id, msg_id, disable_web_page_preview=True)
             return
 
-        bot.edit_message_text(f"📤 ပုံ {len(image_files)} ပုံ ပို့နေပါတယ်...", chat_id, msg_id)
+        safe_edit_text(f"📤 ပုံ {len(image_files)} ပုံ ပို့နေပါတယ်...", chat_id, msg_id)
 
-        static_photos = [p for p in image_files if not p.lower().endswith(".gif") and os.path.getsize(p) <= 9.5 * 1024 * 1024]
+        static_photos = [
+            p for p in image_files if not p.lower().endswith(".gif") and os.path.getsize(p) <= 9.5 * 1024 * 1024
+        ]
         other_files = [p for p in image_files if p not in static_photos]
 
         if len(static_photos) >= 2:
@@ -836,11 +1004,14 @@ def download_and_send_photos(chat_id: int, user_id: int, msg_id: int, url: str):
         for path in other_files:
             send_single_image(chat_id, path, caption="🖼 ပုံဒေါင်းလုဒ်ပြီးပါပြီ။")
 
-        bot.delete_message(chat_id, msg_id)
+        try:
+            bot.delete_message(chat_id, msg_id)
+        except Exception:
+            pass
 
     except Exception as e:
         print(f"[Photo Download Error]: {e}")
-        bot.edit_message_text("❌ ပုံပို့ရာတွင် အမှားဖြစ်သွားပါတယ်။ ပြန်စမ်းကြည့်ပါ။", chat_id, msg_id)
+        safe_edit_text("❌ ပုံပို့ရာတွင် အမှားဖြစ်သွားပါတယ်။ ပြန်စမ်းကြည့်ပါ။", chat_id, msg_id)
     finally:
         shutil.rmtree(photo_dir, ignore_errors=True)
 
@@ -855,6 +1026,7 @@ def build_ydl_opts(
     clients: list | None,
     logger: YtdlpLogger,
     proxy_url: str | None = None,
+    progress_hook=None,
 ) -> dict:
     opts = {
         "outtmpl": outtmpl,
@@ -863,7 +1035,15 @@ def build_ydl_opts(
         "no_warnings": False,
         "logger": logger,
         "geo_bypass": True,
+        # အကြာကြီးရပ်မနေအောင် Timeout နဲ့ Multi-thread download ထည့်ထားမယ်
+        "socket_timeout": 20,
+        "retries": 3,
+        "fragment_retries": 3,
+        "concurrent_fragment_downloads": 4,
     }
+
+    if progress_hook:
+        opts["progress_hooks"] = [progress_hook]
 
     if cookie_path:
         opts["cookiefile"] = cookie_path
@@ -890,7 +1070,9 @@ def build_ydl_opts(
             opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
     else:
         if has_ffmpeg:
+            # H.264 (avc1) MP4 + M4A ကို ဦးစားပေးမှ FFmpeg က Re-encode မလုပ်ဘဲ 1 စက္ကန့်အတွင်း Merge ပြီးပါမယ်
             opts["format"] = (
+                f"bestvideo[height<={quality}][vcodec^=avc1]+bestaudio[ext=m4a]/"
                 f"bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/"
                 f"bestvideo[height<={quality}]+bestaudio/"
                 f"best[height<={quality}][ext=mp4]/best[height<={quality}]/best"
@@ -911,141 +1093,213 @@ def cleanup_temp_files(prefix: str):
         pass
 
 
-def download_and_send(chat_id: int, user_id: int, msg_id: int, url: str, mode: str, quality: str, link_id: str):
-    file_prefix = f"{chat_id}_{link_id}_{uuid.uuid4().hex[:6]}_"
-    outtmpl = os.path.join(DOWNLOAD_DIR, f"{file_prefix}%(id)s.%(ext)s")
-    has_ffmpeg = shutil.which("ffmpeg") is not None
-    is_yt = is_youtube_url(url)
+def download_and_send(
+    chat_id: int,
+    user_id: int,
+    username: str | None,
+    msg_id: int,
+    url: str,
+    mode: str,
+    quality: str,
+    link_id: str,
+):
+    with download_semaphore:
+        file_prefix = f"{chat_id}_{link_id}_{uuid.uuid4().hex[:6]}_"
+        outtmpl = os.path.join(DOWNLOAD_DIR, f"{file_prefix}%(id)s.%(ext)s")
+        has_ffmpeg = shutil.which("ffmpeg") is not None
+        is_yt = is_youtube_url(url)
+        label_name = f"MP3 ({quality}kbps)" if mode == "mp3" else f"Video ({quality}p)"
 
-    cookie_lines = []
-    strategies = []
-    yt_proxy = None
-    yt_proxy_label = "Direct"
+        cookie_lines = []
+        strategies = []
+        yt_proxy = None
+        yt_proxy_label = "Direct"
 
-    if is_yt:
-        yt_proxy, yt_proxy_label = get_youtube_proxy()
-        cookie_lines, _ = load_cookie_lines()
-        if cookie_lines:
-            strategies.append(("yt:web+cookies", True, None, yt_proxy))
-            strategies.append(("yt:mweb+cookies", True, ["mweb", "web"], yt_proxy))
-        strategies.append(("yt:android_vr", False, ["android_vr", "web"], yt_proxy))
-    else:
-        strategies.append(("direct", False, None, None))
+        if is_yt:
+            yt_proxy, yt_proxy_label = get_youtube_proxy()
+            cookie_lines, _ = load_cookie_lines()
+            if cookie_lines:
+                strategies.append(("yt:web+cookies", True, None, yt_proxy))
+                strategies.append(("yt:mweb+cookies", True, ["mweb", "web"], yt_proxy))
+            strategies.append(("yt:android_vr", False, ["android_vr", "web"], yt_proxy))
+        else:
+            strategies.append(("direct", False, None, None))
 
-    info = None
-    file_path = None
-    attempt_errors = []
-    all_warnings = []
+        info = None
+        file_path = None
+        attempt_errors = []
+        all_warnings = []
+        last_progress_edit = [0.0]
 
-    try:
-        for label, use_cookies, clients, active_proxy in strategies:
-            logger = YtdlpLogger()
-            try:
-                cleanup_temp_files(file_prefix)
-                cookie_path = None
-                if use_cookies and cookie_lines:
-                    cookie_path = write_temp_cookie_file(
-                        os.path.join(DOWNLOAD_DIR, f"{file_prefix}cookies.txt"),
-                        cookie_lines,
+        def progress_hook(d: dict):
+            now = time.time()
+            status = d.get("status")
+            if status == "downloading":
+                if now - last_progress_edit[0] < 4.0:
+                    return
+                last_progress_edit[0] = now
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                downloaded = d.get("downloaded_bytes") or 0
+                speed = d.get("speed") or 0
+                speed_str = f" ({speed / (1024 * 1024):.1f} MB/s)" if speed else ""
+                if total > 0:
+                    pct = min(int(downloaded * 100 / total), 100)
+                    safe_edit_text(
+                        f"⏳ {label_name} ဒေါင်းနေပါတယ်... {pct}%{speed_str}",
+                        chat_id,
+                        msg_id,
                     )
+                else:
+                    mb = downloaded / (1024 * 1024)
+                    safe_edit_text(
+                        f"⏳ {label_name} ဒေါင်းနေပါတယ်... {mb:.1f} MB{speed_str}",
+                        chat_id,
+                        msg_id,
+                    )
+            elif status == "finished":
+                last_progress_edit[0] = now
+                safe_edit_text(f"⚙️ {label_name} ဖိုင်ပြင်ဆင်နေပါတယ်...", chat_id, msg_id)
 
-                ydl_opts = build_ydl_opts(
-                    outtmpl,
-                    mode,
-                    quality,
-                    has_ffmpeg,
-                    cookie_path,
-                    clients,
-                    logger,
-                    proxy_url=active_proxy,
-                )
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
-                    downloads = info.get("requested_downloads")
-                    if downloads and downloads[0].get("filepath"):
-                        file_path = downloads[0]["filepath"]
-                    else:
-                        file_path = ydl.prepare_filename(info)
+        try:
+            for label, use_cookies, clients, active_proxy in strategies:
+                logger = YtdlpLogger()
+                try:
+                    cleanup_temp_files(file_prefix)
+                    cookie_path = None
+                    if use_cookies and cookie_lines:
+                        cookie_path = write_temp_cookie_file(
+                            os.path.join(DOWNLOAD_DIR, f"{file_prefix}cookies.txt"),
+                            cookie_lines,
+                        )
 
-                if not file_path or not os.path.exists(file_path):
-                    for fname in os.listdir(DOWNLOAD_DIR):
-                        if (
-                            fname.startswith(file_prefix)
-                            and not fname.endswith(".part")
-                            and not fname.endswith("cookies.txt")
-                        ):
-                            file_path = os.path.join(DOWNLOAD_DIR, fname)
-                            break
+                    ydl_opts = build_ydl_opts(
+                        outtmpl,
+                        mode,
+                        quality,
+                        has_ffmpeg,
+                        cookie_path,
+                        clients,
+                        logger,
+                        proxy_url=active_proxy,
+                        progress_hook=progress_hook,
+                    )
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                        downloads = info.get("requested_downloads")
+                        if downloads and downloads[0].get("filepath"):
+                            file_path = downloads[0]["filepath"]
+                        else:
+                            file_path = ydl.prepare_filename(info)
 
-                if file_path and os.path.exists(file_path):
-                    attempt_errors.clear()
-                    break
-            except Exception as e:
-                err_short = str(e).splitlines()[0][:140]
-                attempt_errors.append(f"[{label}] {err_short}")
-                for w in logger.warnings[:2]:
-                    all_warnings.append(f"[{label}] {w[:150]}")
-                print(f"[Download Attempt {label} Error]: {e} | Warnings: {logger.warnings}")
+                    if not file_path or not os.path.exists(file_path):
+                        for fname in os.listdir(DOWNLOAD_DIR):
+                            if (
+                                fname.startswith(file_prefix)
+                                and not fname.endswith(".part")
+                                and not fname.endswith("cookies.txt")
+                            ):
+                                file_path = os.path.join(DOWNLOAD_DIR, fname)
+                                break
 
-        if attempt_errors or not file_path or not os.path.exists(file_path):
-            combined = "\n".join(attempt_errors + all_warnings)
-            combined_lower = combined.lower()
+                    if file_path and os.path.exists(file_path):
+                        attempt_errors.clear()
+                        break
+                except Exception as e:
+                    err_short = str(e).splitlines()[0][:140]
+                    attempt_errors.append(f"[{label}] {err_short}")
+                    for w in logger.warnings[:2]:
+                        all_warnings.append(f"[{label}] {w[:150]}")
+                    print(f"[Download Attempt {label} Error]: {e} | Warnings: {logger.warnings}")
 
-            if "429" in combined_lower or "too many requests" in combined_lower:
-                msg = "❌ YouTube က လက်ရှိ WARP/Proxy IP ကို ခဏကန့်သတ်ထားပါတယ် (HTTP 429)။"
-            elif "sign in to confirm" in combined_lower or "not a bot" in combined_lower:
-                msg = "❌ YouTube က Bot စစ်နေလို့ ဒေါင်းမရဖြစ်နေပါတယ်။ Cookies အသစ်လဲပေးဖို့ လိုပါတယ်။"
-            else:
-                msg = "❌ ဒေါင်းလုဒ်ဆွဲမရပါ။ Link မှားနေတာ သို့မဟုတ် Private Video ဖြစ်နေနိုင်ပါတယ်။"
+            if attempt_errors or not file_path or not os.path.exists(file_path):
+                combined = "\n".join(attempt_errors + all_warnings)
+                combined_lower = combined.lower()
 
-            if user_id in OWNER_IDS:
-                warn_block = "\n".join(all_warnings[:3]) if all_warnings else "None"
-                msg += f"\n\n🛠 Owner Debug (YT={is_yt}, Proxy={yt_proxy_label}, Cookies={len(cookie_lines)}):\n"
-                msg += "\n".join(attempt_errors[:2])
-                msg += f"\n\n⚠️ Warnings:\n{warn_block[:350]}"
+                if "429" in combined_lower or "too many requests" in combined_lower:
+                    msg = "❌ YouTube က လက်ရှိ WARP/Proxy IP ကို ခဏကန့်သတ်ထားပါတယ် (HTTP 429)။"
+                elif "sign in to confirm" in combined_lower or "not a bot" in combined_lower:
+                    msg = "❌ YouTube က Bot စစ်နေလို့ ဒေါင်းမရဖြစ်နေပါတယ်။ Cookies အသစ်လဲပေးဖို့ လိုပါတယ်။"
+                else:
+                    msg = "❌ ဒေါင်းလုဒ်ဆွဲမရပါ။ Link မှားနေတာ သို့မဟုတ် Private Video ဖြစ်နေနိုင်ပါတယ်။"
 
-            bot.edit_message_text(msg, chat_id, msg_id, disable_web_page_preview=True)
-            return
+                if user_id in OWNER_IDS:
+                    warn_block = "\n".join(all_warnings[:3]) if all_warnings else "None"
+                    msg += f"\n\n🛠 Owner Debug (YT={is_yt}, Proxy={yt_proxy_label}, Cookies={len(cookie_lines)}):\n"
+                    msg += "\n".join(attempt_errors[:2])
+                    msg += f"\n\n⚠️ Warnings:\n{warn_block[:350]}"
 
-        file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
-        if file_size_mb > 49.5:
-            bot.edit_message_text(
-                f"⚠️ ရွေးလိုက်တဲ့ Quality က {file_size_mb:.1f} MB ရှိနေလို့ Telegram က ပို့ခွင့်မပြုပါ (50MB အောက်သာ ရပါတယ်)။\n\n"
-                "👉 Quality ပိုနိမ့်တာ ပြန်ရွေးဒေါင်းကြည့်ပါ။",
-                chat_id,
-                msg_id,
-                reply_markup=build_video_quality_menu(link_id) if mode == "video" else build_audio_quality_menu(link_id),
+                safe_edit_text(msg, chat_id, msg_id, disable_web_page_preview=True)
+                return
+
+            file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
+            title = info.get("title", "Media") if info else "Media"
+            uploader = info.get("uploader", "Unknown") if info else "Unknown"
+            caption = (
+                f"🎵 {title[:100]} ({quality}kbps)"
+                if mode == "mp3"
+                else f"🎬 {title[:100]} ({quality}p)"
             )
-            return
 
-        bot.edit_message_text(f"📤 ဖိုင်ပို့နေပါတယ် ({file_size_mb:.1f} MB)...", chat_id, msg_id)
-        title = info.get("title", "Media") if info else "Media"
-        uploader = info.get("uploader", "Unknown") if info else "Unknown"
-
-        with open(file_path, "rb") as media_file:
-            if mode == "mp3":
-                bot.send_audio(
+            # 2GB အထက်ဆိုရင် Telegram ခွင့်မပြုပါ
+            if file_size_mb > 1950:
+                safe_edit_text(
+                    f"⚠️ ဖိုင်ဆိုဒ်က {file_size_mb:.1f} MB (2GB ကျော်) ရှိနေလို့ ပို့ခွင့်မပြုပါ။ Quality ပိုနိမ့်တာ ပြန်ရွေးပါ။",
                     chat_id,
-                    media_file,
-                    title=title[:64],
-                    performer=uploader[:64],
-                    caption=f"🎵 {title[:100]} ({quality}kbps)",
+                    msg_id,
+                    reply_markup=build_video_quality_menu(link_id) if mode == "video" else build_audio_quality_menu(link_id),
                 )
+                return
+
+            # 50MB ကျော်ရင် Telethon (MTProto) နဲ့ 2GB အထိ ပို့မယ်
+            if file_size_mb > 49.5:
+                if API_ID and API_HASH and HAS_TELETHON:
+                    safe_edit_text(
+                        f"📤 ဖိုင်ကြီး ({file_size_mb:.1f} MB) ကို Telethon (MTProto) နဲ့ တင်နေပါတယ်...",
+                        chat_id,
+                        msg_id,
+                    )
+                    upload_via_telethon(chat_id, username, msg_id, file_path, mode, caption, info)
+                else:
+                    safe_edit_text(
+                        f"⚠️ ဖိုင်ဆိုဒ်က {file_size_mb:.1f} MB ရှိနေလို့ ပုံမှန် Bot API (50MB Limit) နဲ့ ပို့မရပါ။\n\n"
+                        "👉 2GB အထိ ပို့နိုင်ဖို့ Render Environment မှာ API_ID နဲ့ API_HASH ထည့်ပါ (သို့) Quality ပိုနိမ့်တာ ရွေးပါ။",
+                        chat_id,
+                        msg_id,
+                        reply_markup=build_video_quality_menu(link_id) if mode == "video" else build_audio_quality_menu(link_id),
+                    )
+                    return
             else:
-                bot.send_video(
-                    chat_id,
-                    media_file,
-                    caption=f"🎬 {title[:100]} ({quality}p)",
-                    supports_streaming=True,
-                )
+                safe_edit_text(f"📤 ဖိုင်ပို့နေပါတယ် ({file_size_mb:.1f} MB)...", chat_id, msg_id)
+                with open(file_path, "rb") as media_file:
+                    if mode == "mp3":
+                        bot.send_audio(
+                            chat_id,
+                            media_file,
+                            title=title[:64],
+                            performer=uploader[:64],
+                            caption=caption,
+                        )
+                    else:
+                        bot.send_video(
+                            chat_id,
+                            media_file,
+                            caption=caption,
+                            supports_streaming=True,
+                        )
 
-        bot.delete_message(chat_id, msg_id)
+            try:
+                bot.delete_message(chat_id, msg_id)
+            except Exception:
+                pass
 
-    except Exception as e:
-        print(f"[Unexpected Error]: {e}")
-        bot.edit_message_text("❌ ဖိုင်ပို့ရာတွင် အမှားဖြစ်သွားပါတယ်။ ပြန်စမ်းကြည့်ပါ။", chat_id, msg_id)
-    finally:
-        cleanup_temp_files(file_prefix)
+        except Exception as e:
+            print(f"[Unexpected Error]: {e}")
+            err_msg = "❌ ဖိုင်ပို့ရာတွင် အမှားဖြစ်သွားပါတယ်။ ပြန်စမ်းကြည့်ပါ။"
+            if user_id in OWNER_IDS:
+                err_msg += f"\n\n🛠 Owner Debug:\n{str(e)[:250]}"
+            safe_edit_text(err_msg, chat_id, msg_id)
+        finally:
+            cleanup_temp_files(file_prefix)
 
 
 # --- Render Webhook + Health Check Server ---
@@ -1093,9 +1347,10 @@ def register_webhook():
 
 
 if __name__ == "__main__":
-    # Custom PROXY_URL မရှိရင် Cloudflare WARP ကို Background မှာ အလိုအလျောက် နှိုးမယ်
     if not PROXY_URL:
         threading.Thread(target=start_warp_proxy, daemon=True).start()
+    if API_ID and API_HASH:
+        threading.Thread(target=ensure_telethon_ready, daemon=True).start()
 
     port = int(os.getenv("PORT", 8080))
     if RENDER_URL:
