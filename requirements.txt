@@ -3,3 +3,4 @@ yt-dlp[default]
 gallery-dl
 requests
 PySocks
+telethon
