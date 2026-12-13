@@ -1,7 +1,16 @@
 FROM python:3.11-slim
 
-RUN apt-get update && apt-get install -y ffmpeg curl unzip && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh
+RUN apt-get update && apt-get install -y ffmpeg curl unzip ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh \
+    && WGCF_VER=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/ViRb3/wgcf/releases/latest | sed -n 's|.*/tag/v||p') \
+    && WGCF_VER=${WGCF_VER:-2.2.22} \
+    && curl -fsSL "https://github.com/ViRb3/wgcf/releases/download/v${WGCF_VER}/wgcf_${WGCF_VER}_linux_amd64" -o /usr/local/bin/wgcf \
+    && chmod +x /usr/local/bin/wgcf \
+    && mkdir -p /tmp/wp \
+    && curl -fsSL https://github.com/pufferffish/wireproxy/releases/latest/download/wireproxy_linux_amd64.tar.gz | tar -xz -C /tmp/wp \
+    && mv /tmp/wp/wireproxy /usr/local/bin/wireproxy \
+    && chmod +x /usr/local/bin/wireproxy \
+    && rm -rf /tmp/wp
 
 WORKDIR /app
 COPY requirements.txt .
