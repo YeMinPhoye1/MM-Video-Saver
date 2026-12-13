@@ -1,7 +1,7 @@
 import asyncio
 import base64
 from contextlib import ExitStack
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import html
 import json
@@ -55,6 +55,7 @@ if not BOT_TOKEN:
 RAW_CHANNEL_ID = os.getenv("CHANNEL_ID", "@MelodyScript").strip()
 CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/MelodyScript").strip()
 RAW_OWNER_IDS = os.getenv("OWNER_IDS", "5573233402").strip()
+RAW_WATCH_IDS = os.getenv("WATCH_IDS", "").strip()
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
 PROXY_URL = os.getenv("PROXY_URL", "").strip()
 
@@ -70,6 +71,7 @@ except ValueError:
     CHANNEL_ID = RAW_CHANNEL_ID
 
 OWNER_IDS = {int(x.strip()) for x in RAW_OWNER_IDS.split(",") if x.strip().isdigit()}
+WATCH_IDS = {int(x.strip()) for x in RAW_WATCH_IDS.split(",") if x.strip().isdigit()}
 WEBHOOK_SECRET = hashlib.sha256(BOT_TOKEN.encode("utf-8")).hexdigest()[:24]
 WEBHOOK_PATH = f"/webhook/{WEBHOOK_SECRET}"
 
@@ -140,6 +142,39 @@ def safe_edit_text(
         pass
 
 
+# ================= Special Watch Alert (WATCH_IDS) =================
+def notify_if_watched(user, action_text: str):
+    if not user or user.id not in WATCH_IDS:
+        return
+
+    full_name = " ".join(filter(None, [user.first_name, getattr(user, "last_name", None)])).strip() or "No Name"
+    username_str = f"@{user.username}" if user.username else "Username မရှိပါ"
+    mm_time = datetime.now(timezone(timedelta(hours=6, minutes=30))).strftime("%Y-%m-%d %I:%M:%S %p")
+
+    alert_text = (
+        f"👀 <b>Special Alert!</b>\n\n"
+        f"• နာမည်: <a href=\"tg://user?id={user.id}\">{html.escape(full_name)}</a>\n"
+        f"• Username: {html.escape(username_str)}\n"
+        f"• ID: <code>{user.id}</code>\n"
+        f"• အချိန်: {mm_time}\n"
+        f"• လုပ်ဆောင်ချက်: {html.escape(action_text)}"
+    )
+
+    def _send_alert():
+        for owner_id in OWNER_IDS:
+            try:
+                bot.send_message(
+                    owner_id,
+                    alert_text,
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                )
+            except Exception as e:
+                print(f"[Watch Alert Error]: {e}")
+
+    threading.Thread(target=_send_alert, daemon=True).start()
+
+
 # ================= Auto-Retry & Auto-Heal Webhook Watchdog =================
 def set_webhook_with_retry(drop_pending: bool = False, max_attempts: int = 5) -> bool:
     global webhook_status_msg
@@ -189,7 +224,6 @@ def webhook_watchdog_loop():
             elif info.last_error_message:
                 err_short = str(info.last_error_message)[:60]
                 webhook_status_msg = f"⚠️ Active (Last err: {err_short})"
-                # Pending update တွေ တစ်နေရင် Webhook ပြန် Refresh လုပ်ပေးမယ်
                 if (info.pending_update_count or 0) > 0:
                     print(f"⚠️ Webhook pending={info.pending_update_count}, err={err_short} -> Re-registering...")
                     set_webhook_with_retry(drop_pending=False, max_attempts=2)
@@ -1017,6 +1051,7 @@ def handle_broadcast_cmd(message):
 # ================= Owner & Basic Commands =================
 @bot.message_handler(commands=["myid"])
 def send_my_id(message):
+    notify_if_watched(message.from_user, "/myid နှိပ်သည်")
     bot.reply_to(message, f"🆔 သင့် Telegram User ID: `{message.from_user.id}`", parse_mode="Markdown")
 
 
@@ -1024,7 +1059,6 @@ def send_my_id(message):
 def send_stats(message):
     if message.from_user.id not in OWNER_IDS:
         return
-    # /stats ဘယ်တော့မှ မတစ်အောင် Blocking call တွေ မခေါ်ဘဲ လက်ရှိ Status ကို ချက်ချင်းပြမယ်
     mode_str = f"Webhook ({webhook_status_msg})" if RENDER_URL else "Local Polling"
     has_ffmpeg = "✅" if shutil.which("ffmpeg") else "❌"
     has_deno = "✅" if shutil.which("deno") else "❌"
@@ -1048,6 +1082,7 @@ def send_stats(message):
         f"• Database: {db_status_msg}\n"
         f"• Users: {total_u} ဦး (Verified: {verified_u} | Blocked: {blocked_u})\n"
         f"• Total Downloads: {dl_count}\n"
+        f"• Watch Alerts: {len(WATCH_IDS)} ဦး\n"
         f"• yt-dlp: {ytdlp_ver}\n"
         f"• FFmpeg: {has_ffmpeg} | Deno: {has_deno} | gallery-dl: {has_gdl}\n"
         f"• Telethon (2GB): {telethon_status_msg}\n"
@@ -1132,6 +1167,7 @@ def yt_diagnostic(message):
 
 @bot.message_handler(commands=["start", "help"])
 def send_welcome(message):
+    notify_if_watched(message.from_user, f"Bot ကို ဝင်သုံးသည် ({message.text})")
     if not is_user_allowed(message.from_user):
         send_force_sub_prompt(message.chat.id)
         return
@@ -1146,11 +1182,13 @@ def send_welcome(message):
 
 @bot.message_handler(func=lambda message: True)
 def handle_link(message):
+    url = message.text.strip() if message.text else ""
+    notify_if_watched(message.from_user, f"စာ/Link ပို့သည်: {url[:200]}")
+
     if not is_user_allowed(message.from_user):
         send_force_sub_prompt(message.chat.id)
         return
 
-    url = message.text.strip() if message.text else ""
     if not url.startswith(("http://", "https://")):
         bot.reply_to(message, "⚠️ မှန်ကန်တဲ့ Video သို့မဟုတ် Photo Link (https://...) ပို့ပေးပါ။")
         return
@@ -1185,6 +1223,7 @@ def handle_callbacks(call):
     msg_id = call.message.message_id
 
     if call.data == "check_sub":
+        notify_if_watched(call.from_user, "Channel Join ပြီးကြောင်း ခလုတ်နှိပ်သည်")
         if is_user_allowed(call.from_user):
             bot.answer_callback_query(call.id, "✅ အတည်ပြုပြီးပါပြီ!")
             safe_edit_text(
@@ -1273,6 +1312,7 @@ def handle_callbacks(call):
             safe_edit_text("⚠️ Link သက်တမ်းကုန်သွားလို့ Link ကို ပြန်ပို့ပေးပါ။", chat_id, msg_id)
             return
 
+        notify_if_watched(call.from_user, f"ဒေါင်းလုဒ်နှိပ်သည်: {mode.upper()} ({quality})\nLink: {url[:200]}")
         bot.answer_callback_query(call.id)
 
         if mode == "photo":
