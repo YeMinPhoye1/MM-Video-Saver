@@ -2406,7 +2406,6 @@ if __name__ == "__main__":
     if RENDER_URL:
         app = web.Application()
         app.router.add_get("/", handle_root)
-        app.router.add_head("/", handle_root)
         app.router.add_get("/fixwebhook", handle_fixwebhook)
         app.router.add_post(WEBHOOK_PATH, handle_webhook)
         app.on_startup.append(on_startup)
