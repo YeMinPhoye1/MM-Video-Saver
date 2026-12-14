@@ -2,6 +2,7 @@ import asyncio
 import base64
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
+import gc
 import hashlib
 import html
 import json
@@ -16,6 +17,9 @@ import time
 from urllib.parse import urlparse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# Render Free (512MB RAM) မပြည့်အောင် Deno JS Runtime ရဲ့ RAM ကို 128MB မှာ ကန့်သတ်ထားမယ်
+os.environ.setdefault("DENO_V8_FLAGS", "--max-old-space-size=128")
 
 import requests
 import telebot
@@ -32,7 +36,6 @@ except Exception:
 
 try:
     from telethon import TelegramClient
-    from telethon.sessions import MemorySession
     from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo, InputPeerUser
 
     HAS_TELETHON = True
@@ -59,7 +62,7 @@ RAW_WATCH_IDS = os.getenv("WATCH_IDS", "").strip()
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
 PROXY_URL = os.getenv("PROXY_URL", "").strip()
 
-# Telethon (MTProto 2GB Upload)
+# Telethon (MTProto 2GB Upload - 50MB ကျော်မှသာ ခေါ်သုံးမည်)
 RAW_API_ID = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
 API_ID = int(RAW_API_ID) if RAW_API_ID.isdigit() else 0
@@ -80,6 +83,7 @@ bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
 DOWNLOAD_DIR = "downloads"
 USERS_FILE = "verified_users.json"
 WARP_DIR = "/tmp/warp" if os.name != "nt" else "warp_data"
+TELETHON_SESSION_PATH = "/tmp/telethon_bot" if os.name != "nt" else "telethon_bot"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 BROWSER_HEADERS = {
@@ -94,10 +98,11 @@ IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 users_lock = threading.Lock()
 db_init_lock = threading.Lock()
 warp_lock = threading.Lock()
-telethon_init_lock = threading.Lock()
+telethon_upload_lock = threading.Lock()
 webhook_lock = threading.Lock()
 broadcast_lock = threading.Lock()
-download_semaphore = threading.Semaphore(2)
+# 512MB RAM မပြည့်အောင် Download ကို တစ်ကြိမ် ၁ ခုစီ Queue စီလုပ်မယ်
+download_semaphore = threading.Semaphore(1)
 
 user_links = {}
 pending_broadcasts = {}
@@ -105,12 +110,12 @@ broadcast_running = False
 
 warp_proc = None
 warp_proxy_url = None
+warp_last_ok = 0.0
 warp_status_msg = "⏳ Starting..."
 
-telethon_loop = None
-telethon_client = None
-telethon_status_msg = "❌ API_ID/API_HASH မထည့်ရသေးပါ"
-
+telethon_status_msg = (
+    "💤 Standby (50MB+ မှသာ ဖွင့်မည်)" if (API_ID and API_HASH and HAS_TELETHON) else "❌ API_ID/API_HASH မထည့်ရသေးပါ"
+)
 webhook_status_msg = "⏳ Starting..."
 
 firestore_db = None
@@ -207,7 +212,6 @@ def set_webhook_with_retry(drop_pending: bool = False, max_attempts: int = 5) ->
 
 
 def webhook_watchdog_loop():
-    """Server Restart ကျလည်း Webhook မပြုတ်အောင် ၅ မိနစ်တစ်ခါ အလိုအလျောက် စစ်ပြီး ပြန်ချိတ်မယ်"""
     global webhook_status_msg
     time.sleep(2)
     set_webhook_with_retry(drop_pending=False, max_attempts=5)
@@ -215,7 +219,7 @@ def webhook_watchdog_loop():
     expected_url = f"{RENDER_URL}{WEBHOOK_PATH}"
 
     while True:
-        time.sleep(300)  # 5 minutes
+        time.sleep(300)
         try:
             info = bot.get_webhook_info()
             if info.url != expected_url:
@@ -441,60 +445,7 @@ def record_download_stat(user_id: int):
 load_local_users()
 
 
-# ================= Telethon (MTProto 2GB Upload) =================
-def _start_telethon_loop():
-    global telethon_loop
-    telethon_loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(telethon_loop)
-    telethon_loop.run_forever()
-
-
-def ensure_telethon_ready() -> bool:
-    global telethon_client, telethon_status_msg
-
-    if not HAS_TELETHON:
-        telethon_status_msg = "❌ telethon library မရှိပါ"
-        return False
-    if not API_ID or not API_HASH:
-        telethon_status_msg = "❌ API_ID/API_HASH မထည့်ရသေးပါ"
-        return False
-
-    with telethon_init_lock:
-        if telethon_client is not None and telethon_client.is_connected():
-            return True
-
-        if telethon_loop is None:
-            t = threading.Thread(target=_start_telethon_loop, daemon=True)
-            t.start()
-            for _ in range(30):
-                if telethon_loop is not None and telethon_loop.is_running():
-                    break
-                time.sleep(0.1)
-
-        async def _connect():
-            client = TelegramClient(
-                MemorySession(),
-                API_ID,
-                API_HASH,
-                receive_updates=False,
-                flood_sleep_threshold=60,
-            )
-            await client.start(bot_token=BOT_TOKEN)
-            return client
-
-        try:
-            fut = asyncio.run_coroutine_threadsafe(_connect(), telethon_loop)
-            telethon_client = fut.result(timeout=30)
-            telethon_status_msg = "✅ Active (Up to 2GB)"
-            print("✅ Telethon MTProto Client ချိတ်ဆက်ပြီးပါပြီ (2GB Ready)")
-            return True
-        except Exception as e:
-            telethon_status_msg = f"❌ Error: {str(e)[:60]}"
-            print(f"[Telethon Init Error]: {e}")
-            telethon_client = None
-            return False
-
-
+# ================= Telethon (On-Demand 2GB Upload - RAM ချွေတာရန်) =================
 def upload_via_telethon(
     chat_id: int,
     username: str | None,
@@ -504,8 +455,10 @@ def upload_via_telethon(
     caption: str,
     info: dict | None,
 ):
-    if not ensure_telethon_ready():
-        raise RuntimeError(telethon_status_msg)
+    global telethon_status_msg
+
+    if not HAS_TELETHON or not API_ID or not API_HASH:
+        raise RuntimeError("Telethon API_ID/API_HASH မထည့်ရသေးပါ")
 
     file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
     last_edit = [0.0]
@@ -520,54 +473,85 @@ def upload_via_telethon(
         text = f"📤 Telegram ပေါ် တင်နေပါတယ် (MTProto)... {pct}% ({done_mb:.1f} / {file_size_mb:.1f} MB)"
         threading.Thread(target=safe_edit_text, args=(text, chat_id, msg_id), daemon=True).start()
 
-    async def _send():
-        entity = None
-        if username:
-            try:
-                entity = await telethon_client.get_input_entity(username)
-            except Exception:
-                entity = None
-        if entity is None:
-            try:
-                entity = await telethon_client.get_input_entity(chat_id)
-            except Exception:
-                entity = InputPeerUser(chat_id, 0)
-
-        duration = int((info or {}).get("duration") or 0)
-        width = int((info or {}).get("width") or 0)
-        height = int((info or {}).get("height") or 0)
-        title = ((info or {}).get("title") or "Media")[:64]
-        performer = ((info or {}).get("uploader") or "Unknown")[:64]
-
-        attributes = []
-        if mode == "mp3":
-            attributes.append(DocumentAttributeAudio(duration=duration, title=title, performer=performer))
-        else:
-            if width > 0 and height > 0:
-                attributes.append(
-                    DocumentAttributeVideo(
-                        duration=duration,
-                        w=width,
-                        h=height,
-                        supports_streaming=True,
-                    )
-                )
-
-        await telethon_client.send_file(
-            entity,
-            file_path,
-            caption=caption,
-            supports_streaming=(mode != "mp3"),
-            attributes=attributes or None,
-            part_size_kb=512,
-            progress_callback=progress_cb,
+    async def _connect_and_send():
+        client = TelegramClient(
+            TELETHON_SESSION_PATH,
+            API_ID,
+            API_HASH,
+            receive_updates=False,
+            flood_sleep_threshold=60,
         )
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                await client.start(bot_token=BOT_TOKEN)
 
-    fut = asyncio.run_coroutine_threadsafe(_send(), telethon_loop)
-    fut.result(timeout=900)
+            entity = None
+            if username:
+                try:
+                    entity = await client.get_input_entity(username)
+                except Exception:
+                    entity = None
+            if entity is None:
+                try:
+                    entity = await client.get_input_entity(chat_id)
+                except Exception:
+                    entity = InputPeerUser(chat_id, 0)
+
+            duration = int((info or {}).get("duration") or 0)
+            width = int((info or {}).get("width") or 0)
+            height = int((info or {}).get("height") or 0)
+            title = ((info or {}).get("title") or "Media")[:64]
+            performer = ((info or {}).get("uploader") or "Unknown")[:64]
+
+            attributes = []
+            if mode == "mp3":
+                attributes.append(DocumentAttributeAudio(duration=duration, title=title, performer=performer))
+            else:
+                if width > 0 and height > 0:
+                    attributes.append(
+                        DocumentAttributeVideo(
+                            duration=duration,
+                            w=width,
+                            h=height,
+                            supports_streaming=True,
+                        )
+                    )
+
+            await client.send_file(
+                entity,
+                file_path,
+                caption=caption,
+                supports_streaming=(mode != "mp3"),
+                attributes=attributes or None,
+                part_size_kb=512,
+                progress_callback=progress_cb,
+            )
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+    with telethon_upload_lock:
+        telethon_status_msg = "📤 Uploading (2GB Mode)..."
+        loop = asyncio.new_event_loop()
+        try:
+            asyncio.set_event_loop(loop)
+            loop.run_until_complete(_connect_and_send())
+            telethon_status_msg = "💤 Standby (50MB+ မှသာ ဖွင့်မည်)"
+        except Exception as e:
+            telethon_status_msg = f"❌ Error: {str(e)[:50]}"
+            raise
+        finally:
+            try:
+                loop.close()
+            except Exception:
+                pass
+            gc.collect()
 
 
-# ================= Cloudflare WARP (wireproxy) =================
+# ================= Cloudflare WARP (wireproxy + Keepalive + Auto-Heal) =================
 def wait_for_port(host: str, port: int, timeout: float = 6.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -579,12 +563,29 @@ def wait_for_port(host: str, port: int, timeout: float = 6.0) -> bool:
     return False
 
 
-def start_warp_proxy() -> bool:
-    global warp_proc, warp_proxy_url, warp_status_msg
+def is_warp_alive(proxy_url: str, timeout: float = 5.0) -> bool:
+    try:
+        r = requests.get(
+            "https://www.cloudflare.com/cdn-cgi/trace",
+            proxies={"http": proxy_url, "https": proxy_url},
+            timeout=timeout,
+        )
+        return r.status_code == 200 and "warp=on" in r.text
+    except Exception:
+        return False
+
+
+def start_warp_proxy(force_restart: bool = False) -> bool:
+    global warp_proc, warp_proxy_url, warp_last_ok, warp_status_msg
 
     with warp_lock:
-        if warp_proc and warp_proc.poll() is None and warp_proxy_url:
-            return True
+        if not force_restart and warp_proc and warp_proc.poll() is None and warp_proxy_url:
+            if time.time() - warp_last_ok < 90:
+                return True
+            if is_warp_alive(warp_proxy_url, timeout=4.0):
+                warp_last_ok = time.time()
+                return True
+            print("⚠️ WARP လိုင်း ငြိမ်နေသဖြင့် wireproxy ကို ပြန်နှိုးနေပါသည်...")
 
         if not shutil.which("wireproxy") or not shutil.which("wgcf"):
             warp_status_msg = "❌ wgcf/wireproxy မရှိပါ"
@@ -626,6 +627,9 @@ def start_warp_proxy() -> bool:
             with open(wg_profile, "r", encoding="utf-8") as f:
                 profile_text = f.read()
             profile_text = profile_text.replace("engage.cloudflareclient.com:2408", "162.159.192.1:2408")
+            # UDP ချိတ်ဆက်မှု မပြတ်အောင် PersistentKeepalive = 25 ထည့်မယ်
+            if "PersistentKeepalive" not in profile_text:
+                profile_text = profile_text.rstrip() + "\nPersistentKeepalive = 25\n"
             with open(wg_profile, "w", encoding="utf-8") as f:
                 f.write(profile_text)
 
@@ -640,6 +644,10 @@ def start_warp_proxy() -> bool:
 
             if warp_proc and warp_proc.poll() is None:
                 warp_proc.terminate()
+                try:
+                    warp_proc.wait(timeout=3)
+                except Exception:
+                    warp_proc.kill()
 
             warp_proc = subprocess.Popen(
                 ["wireproxy", "-c", wireproxy_conf],
@@ -662,10 +670,11 @@ def start_warp_proxy() -> bool:
                     r = requests.get(
                         "https://www.cloudflare.com/cdn-cgi/trace",
                         proxies={"http": candidate, "https": candidate},
-                        timeout=10,
+                        timeout=8,
                     )
                     if r.status_code == 200 and "warp=on" in r.text:
                         warp_proxy_url = candidate
+                        warp_last_ok = time.time()
                         ip_match = re.search(r"ip=([^\n]+)", r.text)
                         warp_ip = ip_match.group(1) if ip_match else "OK"
                         warp_status_msg = f"✅ Active (warp=on, {warp_ip})"
@@ -691,12 +700,14 @@ def start_warp_proxy() -> bool:
 def get_youtube_proxy(auto_start: bool = True) -> tuple[str | None, str]:
     if PROXY_URL:
         return PROXY_URL, "Custom PROXY_URL"
-    if warp_proc and warp_proc.poll() is None and warp_proxy_url:
-        return warp_proxy_url, "Cloudflare WARP"
-    if auto_start:
-        start_warp_proxy()
-        if warp_proxy_url:
+    if not auto_start:
+        if warp_proc and warp_proc.poll() is None and warp_proxy_url:
             return warp_proxy_url, "Cloudflare WARP"
+        return None, "None"
+
+    start_warp_proxy(force_restart=False)
+    if warp_proxy_url:
+        return warp_proxy_url, "Cloudflare WARP"
     return None, "None"
 
 
@@ -949,7 +960,7 @@ def run_broadcast_job(owner_chat_id: int, status_msg_id: int, job: dict):
                     print(f"[Broadcast Unexpected uid={uid}]: {e}")
                     break
 
-            time.sleep(0.05)  # ~20 msg/sec (Telegram Safe Rate Limit)
+            time.sleep(0.05)
 
             now = time.time()
             if idx % 25 == 0 or (now - last_update >= 4.0 and idx < total_targets):
@@ -1142,6 +1153,7 @@ def yt_diagnostic(message):
         finally:
             if os.path.exists(tmp_cookie):
                 os.remove(tmp_cookie)
+            gc.collect()
 
         warn_text = "\n".join(logger.warnings[:4]) if logger.warnings else "None"
         ytdlp_ver = getattr(yt_dlp.version, "__version__", "unknown")
@@ -1238,7 +1250,6 @@ def handle_callbacks(call):
 
     parts = call.data.split("|")
 
-    # Broadcast Confirm / Cancel Callbacks (Owner Only)
     if parts[0] == "bc" and len(parts) == 3:
         if user_id not in OWNER_IDS:
             bot.answer_callback_query(call.id, "⛔ Owner သာ အသုံးပြုနိုင်ပါသည်။", show_alert=True)
@@ -1560,9 +1571,10 @@ def download_and_send_photos(chat_id: int, user_id: int, msg_id: int, url: str):
         safe_edit_text("❌ ပုံပို့ရာတွင် အမှားဖြစ်သွားပါတယ်။ ပြန်စမ်းကြည့်ပါ။", chat_id, msg_id)
     finally:
         shutil.rmtree(photo_dir, ignore_errors=True)
+        gc.collect()
 
 
-# ================= Video / MP3 Download စနစ် =================
+# ================= Video / MP3 Download စနစ် (Low-RAM Optimized) =================
 def build_ydl_opts(
     outtmpl: str,
     mode: str,
@@ -1581,10 +1593,12 @@ def build_ydl_opts(
         "no_warnings": False,
         "logger": logger,
         "geo_bypass": True,
-        "socket_timeout": 20,
-        "retries": 3,
-        "fragment_retries": 3,
-        "concurrent_fragment_downloads": 4,
+        "socket_timeout": 15,
+        "retries": 2,
+        "fragment_retries": 2,
+        "concurrent_fragment_downloads": 1,
+        "buffersize": 65536,
+        "http_chunk_size": 5 * 1024 * 1024,
     }
 
     if progress_hook:
@@ -1611,6 +1625,8 @@ def build_ydl_opts(
                     "preferredquality": quality,
                 }
             ]
+            # FFmpeg thread 1 ခုတည်းသုံးမှ RAM spike မတက်ပါ
+            opts["postprocessor_args"] = {"extractaudio": ["-threads", "1"]}
         else:
             opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
     else:
@@ -1622,6 +1638,7 @@ def build_ydl_opts(
                 f"best[height<={quality}][ext=mp4]/best[height<={quality}]/best"
             )
             opts["merge_output_format"] = "mp4"
+            opts["postprocessor_args"] = {"merger": ["-threads", "1"]}
         else:
             opts["format"] = f"best[height<={quality}][ext=mp4]/best[height<={quality}]/best"
 
@@ -1647,8 +1664,13 @@ def download_and_send(
     quality: str,
     link_id: str,
 ):
-    with download_semaphore:
-        file_prefix = f"{chat_id}_{link_id}_{uuid.uuid4().hex[:6]}_"
+    acquired = download_semaphore.acquire(blocking=False)
+    if not acquired:
+        safe_edit_text("⏳ အခြားဖိုင်တစ်ခု ဒေါင်းနေဆဲမို့ အလှည့်စောင့်နေပါတယ်...", chat_id, msg_id)
+        download_semaphore.acquire()
+
+    file_prefix = f"{chat_id}_{link_id}_{uuid.uuid4().hex[:6]}_"
+    try:
         outtmpl = os.path.join(DOWNLOAD_DIR, f"{file_prefix}%(id)s.%(ext)s")
         has_ffmpeg = shutil.which("ffmpeg") is not None
         is_yt = is_youtube_url(url)
@@ -1704,145 +1726,146 @@ def download_and_send(
                 last_progress_edit[0] = now
                 safe_edit_text(f"⚙️ {label_name} ဖိုင်ပြင်ဆင်နေပါတယ်...", chat_id, msg_id)
 
-        try:
-            for label, use_cookies, clients, active_proxy in strategies:
-                logger = YtdlpLogger()
-                try:
-                    cleanup_temp_files(file_prefix)
-                    cookie_path = None
-                    if use_cookies and cookie_lines:
-                        cookie_path = write_temp_cookie_file(
-                            os.path.join(DOWNLOAD_DIR, f"{file_prefix}cookies.txt"),
-                            cookie_lines,
-                        )
-
-                    ydl_opts = build_ydl_opts(
-                        outtmpl,
-                        mode,
-                        quality,
-                        has_ffmpeg,
-                        cookie_path,
-                        clients,
-                        logger,
-                        proxy_url=active_proxy,
-                        progress_hook=progress_hook,
+        for label, use_cookies, clients, active_proxy in strategies:
+            logger = YtdlpLogger()
+            try:
+                cleanup_temp_files(file_prefix)
+                cookie_path = None
+                if use_cookies and cookie_lines:
+                    cookie_path = write_temp_cookie_file(
+                        os.path.join(DOWNLOAD_DIR, f"{file_prefix}cookies.txt"),
+                        cookie_lines,
                     )
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(url, download=True)
-                        downloads = info.get("requested_downloads")
-                        if downloads and downloads[0].get("filepath"):
-                            file_path = downloads[0]["filepath"]
-                        else:
-                            file_path = ydl.prepare_filename(info)
 
-                    if not file_path or not os.path.exists(file_path):
-                        for fname in os.listdir(DOWNLOAD_DIR):
-                            if (
-                                fname.startswith(file_prefix)
-                                and not fname.endswith(".part")
-                                and not fname.endswith("cookies.txt")
-                            ):
-                                file_path = os.path.join(DOWNLOAD_DIR, fname)
-                                break
+                ydl_opts = build_ydl_opts(
+                    outtmpl,
+                    mode,
+                    quality,
+                    has_ffmpeg,
+                    cookie_path,
+                    clients,
+                    logger,
+                    proxy_url=active_proxy,
+                    progress_hook=progress_hook,
+                )
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    downloads = info.get("requested_downloads")
+                    if downloads and downloads[0].get("filepath"):
+                        file_path = downloads[0]["filepath"]
+                    else:
+                        file_path = ydl.prepare_filename(info)
 
-                    if file_path and os.path.exists(file_path):
-                        attempt_errors.clear()
-                        break
-                except Exception as e:
-                    err_short = str(e).splitlines()[0][:140]
-                    attempt_errors.append(f"[{label}] {err_short}")
-                    for w in logger.warnings[:2]:
-                        all_warnings.append(f"[{label}] {w[:150]}")
-                    print(f"[Download Attempt {label} Error]: {e} | Warnings: {logger.warnings}")
+                if not file_path or not os.path.exists(file_path):
+                    for fname in os.listdir(DOWNLOAD_DIR):
+                        if (
+                            fname.startswith(file_prefix)
+                            and not fname.endswith(".part")
+                            and not fname.endswith("cookies.txt")
+                        ):
+                            file_path = os.path.join(DOWNLOAD_DIR, fname)
+                            break
 
-            if attempt_errors or not file_path or not os.path.exists(file_path):
-                combined = "\n".join(attempt_errors + all_warnings)
-                combined_lower = combined.lower()
+                if file_path and os.path.exists(file_path):
+                    attempt_errors.clear()
+                    break
+            except Exception as e:
+                err_short = str(e).splitlines()[0][:140]
+                attempt_errors.append(f"[{label}] {err_short}")
+                for w in logger.warnings[:2]:
+                    all_warnings.append(f"[{label}] {w[:150]}")
+                print(f"[Download Attempt {label} Error]: {e} | Warnings: {logger.warnings}")
 
-                if "429" in combined_lower or "too many requests" in combined_lower:
-                    msg = "❌ YouTube က လက်ရှိ WARP/Proxy IP ကို ခဏကန့်သတ်ထားပါတယ် (HTTP 429)။"
-                elif "sign in to confirm" in combined_lower or "not a bot" in combined_lower:
-                    msg = "❌ YouTube က Bot စစ်နေလို့ ဒေါင်းမရဖြစ်နေပါတယ်။ Cookies အသစ်လဲပေးဖို့ လိုပါတယ်။"
-                else:
-                    msg = "❌ ဒေါင်းလုဒ်ဆွဲမရပါ။ Link မှားနေတာ သို့မဟုတ် Private Video ဖြစ်နေနိုင်ပါတယ်။"
+        if attempt_errors or not file_path or not os.path.exists(file_path):
+            combined = "\n".join(attempt_errors + all_warnings)
+            combined_lower = combined.lower()
 
-                if user_id in OWNER_IDS:
-                    warn_block = "\n".join(all_warnings[:3]) if all_warnings else "None"
-                    msg += f"\n\n🛠 Owner Debug (YT={is_yt}, Proxy={yt_proxy_label}, Cookies={len(cookie_lines)}):\n"
-                    msg += "\n".join(attempt_errors[:2])
-                    msg += f"\n\n⚠️ Warnings:\n{warn_block[:350]}"
+            if "429" in combined_lower or "too many requests" in combined_lower:
+                msg = "❌ YouTube က လက်ရှိ WARP/Proxy IP ကို ခဏကန့်သတ်ထားပါတယ် (HTTP 429)။"
+            elif "sign in to confirm" in combined_lower or "not a bot" in combined_lower:
+                msg = "❌ YouTube က Bot စစ်နေလို့ ဒေါင်းမရဖြစ်နေပါတယ်။ Cookies အသစ်လဲပေးဖို့ လိုပါတယ်။"
+            else:
+                msg = "❌ ဒေါင်းလုဒ်ဆွဲမရပါ။ Link မှားနေတာ သို့မဟုတ် Private Video ဖြစ်နေနိုင်ပါတယ်။"
 
-                safe_edit_text(msg, chat_id, msg_id, disable_web_page_preview=True)
-                return
+            if user_id in OWNER_IDS:
+                warn_block = "\n".join(all_warnings[:3]) if all_warnings else "None"
+                msg += f"\n\n🛠 Owner Debug (YT={is_yt}, Proxy={yt_proxy_label}, Cookies={len(cookie_lines)}):\n"
+                msg += "\n".join(attempt_errors[:2])
+                msg += f"\n\n⚠️ Warnings:\n{warn_block[:350]}"
 
-            file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
-            title = info.get("title", "Media") if info else "Media"
-            uploader = info.get("uploader", "Unknown") if info else "Unknown"
-            caption = (
-                f"🎵 {title[:100]} ({quality}kbps)"
-                if mode == "mp3"
-                else f"🎬 {title[:100]} ({quality}p)"
+            safe_edit_text(msg, chat_id, msg_id, disable_web_page_preview=True)
+            return
+
+        file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
+        title = info.get("title", "Media") if info else "Media"
+        uploader = info.get("uploader", "Unknown") if info else "Unknown"
+        caption = (
+            f"🎵 {title[:100]} ({quality}kbps)"
+            if mode == "mp3"
+            else f"🎬 {title[:100]} ({quality}p)"
+        )
+
+        if file_size_mb > 1950:
+            safe_edit_text(
+                f"⚠️ ဖိုင်ဆိုဒ်က {file_size_mb:.1f} MB (2GB ကျော်) ရှိနေလို့ ပို့ခွင့်မပြုပါ။ Quality ပိုနိမ့်တာ ပြန်ရွေးပါ။",
+                chat_id,
+                msg_id,
+                reply_markup=build_video_quality_menu(link_id) if mode == "video" else build_audio_quality_menu(link_id),
             )
+            return
 
-            if file_size_mb > 1950:
+        if file_size_mb > 49.5:
+            if API_ID and API_HASH and HAS_TELETHON:
                 safe_edit_text(
-                    f"⚠️ ဖိုင်ဆိုဒ်က {file_size_mb:.1f} MB (2GB ကျော်) ရှိနေလို့ ပို့ခွင့်မပြုပါ။ Quality ပိုနိမ့်တာ ပြန်ရွေးပါ။",
+                    f"📤 ဖိုင်ကြီး ({file_size_mb:.1f} MB) ကို Telethon (MTProto) နဲ့ တင်နေပါတယ်...",
+                    chat_id,
+                    msg_id,
+                )
+                upload_via_telethon(chat_id, username, msg_id, file_path, mode, caption, info)
+            else:
+                safe_edit_text(
+                    f"⚠️ ဖိုင်ဆိုဒ်က {file_size_mb:.1f} MB ရှိနေလို့ ပုံမှန် Bot API (50MB Limit) နဲ့ ပို့မရပါ။\n\n"
+                    "👉 2GB အထိ ပို့နိုင်ဖို့ Render Environment မှာ API_ID နဲ့ API_HASH ထည့်ပါ (သို့) Quality ပိုနိမ့်တာ ရွေးပါ။",
                     chat_id,
                     msg_id,
                     reply_markup=build_video_quality_menu(link_id) if mode == "video" else build_audio_quality_menu(link_id),
                 )
                 return
-
-            if file_size_mb > 49.5:
-                if API_ID and API_HASH and HAS_TELETHON:
-                    safe_edit_text(
-                        f"📤 ဖိုင်ကြီး ({file_size_mb:.1f} MB) ကို Telethon (MTProto) နဲ့ တင်နေပါတယ်...",
+        else:
+            safe_edit_text(f"📤 ဖိုင်ပို့နေပါတယ် ({file_size_mb:.1f} MB)...", chat_id, msg_id)
+            with open(file_path, "rb") as media_file:
+                if mode == "mp3":
+                    bot.send_audio(
                         chat_id,
-                        msg_id,
+                        media_file,
+                        title=title[:64],
+                        performer=uploader[:64],
+                        caption=caption,
                     )
-                    upload_via_telethon(chat_id, username, msg_id, file_path, mode, caption, info)
                 else:
-                    safe_edit_text(
-                        f"⚠️ ဖိုင်ဆိုဒ်က {file_size_mb:.1f} MB ရှိနေလို့ ပုံမှန် Bot API (50MB Limit) နဲ့ ပို့မရပါ။\n\n"
-                        "👉 2GB အထိ ပို့နိုင်ဖို့ Render Environment မှာ API_ID နဲ့ API_HASH ထည့်ပါ (သို့) Quality ပိုနိမ့်တာ ရွေးပါ။",
+                    bot.send_video(
                         chat_id,
-                        msg_id,
-                        reply_markup=build_video_quality_menu(link_id) if mode == "video" else build_audio_quality_menu(link_id),
+                        media_file,
+                        caption=caption,
+                        supports_streaming=True,
                     )
-                    return
-            else:
-                safe_edit_text(f"📤 ဖိုင်ပို့နေပါတယ် ({file_size_mb:.1f} MB)...", chat_id, msg_id)
-                with open(file_path, "rb") as media_file:
-                    if mode == "mp3":
-                        bot.send_audio(
-                            chat_id,
-                            media_file,
-                            title=title[:64],
-                            performer=uploader[:64],
-                            caption=caption,
-                        )
-                    else:
-                        bot.send_video(
-                            chat_id,
-                            media_file,
-                            caption=caption,
-                            supports_streaming=True,
-                        )
 
-            record_download_stat(user_id)
-            try:
-                bot.delete_message(chat_id, msg_id)
-            except Exception:
-                pass
+        record_download_stat(user_id)
+        try:
+            bot.delete_message(chat_id, msg_id)
+        except Exception:
+            pass
 
-        except Exception as e:
-            print(f"[Unexpected Error]: {e}")
-            err_msg = "❌ ဖိုင်ပို့ရာတွင် အမှားဖြစ်သွားပါတယ်။ ပြန်စမ်းကြည့်ပါ။"
-            if user_id in OWNER_IDS:
-                err_msg += f"\n\n🛠 Owner Debug:\n{str(e)[:250]}"
-            safe_edit_text(err_msg, chat_id, msg_id)
-        finally:
-            cleanup_temp_files(file_prefix)
+    except Exception as e:
+        print(f"[Unexpected Error]: {e}")
+        err_msg = "❌ ဖိုင်ပို့ရာတွင် အမှားဖြစ်သွားပါတယ်။ ပြန်စမ်းကြည့်ပါ။"
+        if user_id in OWNER_IDS:
+            err_msg += f"\n\n🛠 Owner Debug:\n{str(e)[:250]}"
+        safe_edit_text(err_msg, chat_id, msg_id)
+    finally:
+        cleanup_temp_files(file_prefix)
+        gc.collect()
+        download_semaphore.release()
 
 
 # --- Render Webhook + Health Check Server ---
@@ -1890,8 +1913,6 @@ if __name__ == "__main__":
     threading.Thread(target=init_database, daemon=True).start()
     if not PROXY_URL:
         threading.Thread(target=start_warp_proxy, daemon=True).start()
-    if API_ID and API_HASH:
-        threading.Thread(target=ensure_telethon_ready, daemon=True).start()
 
     port = int(os.getenv("PORT", 8080))
     if RENDER_URL:
