@@ -1,4 +1,5 @@
-pyTelegramBotAPI
+aiogram>=3.10.0
+aiohttp
 yt-dlp[default]
 gallery-dl
 requests
