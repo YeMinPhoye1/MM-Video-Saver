@@ -18,9 +18,6 @@ from urllib.parse import urlparse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# Render Free (512MB RAM) မပြည့်အောင် Deno JS Runtime ရဲ့ RAM ကို 128MB မှာ ကန့်သတ်ထားမယ်
-os.environ.setdefault("DENO_V8_FLAGS", "--max-old-space-size=128")
-
 import requests
 import telebot
 from telebot.apihelper import ApiTelegramException
