@@ -2100,10 +2100,18 @@ def build_ydl_opts(
 
     if mode == "mp3":
         if quality == "m4a" or not has_ffmpeg:
-            # FFmpeg ပြန်မပြောင်းဘဲ မူရင်း M4A တန်းဒေါင်းမယ် (CPU 0% / 15-30 စက္ကန့်)
-            opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
+            # audio-only မတွေ့ရင်တောင် 720p/1080p ဗီဒီယိုကြီး မဆွဲဘဲ 360p အသေးပဲယူပြီး အသံသီးသန့် ခွဲထုတ်မယ်
+            opts["format"] = "bestaudio[ext=m4a]/bestaudio/best[height<=360]/best"
+            if has_ffmpeg:
+                opts["postprocessors"] = [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": "m4a",
+                    }
+                ]
+                opts["postprocessor_args"] = {"extractaudio": ["-threads", "1"]}
         else:
-            opts["format"] = "bestaudio/best"
+            opts["format"] = "bestaudio/best[height<=360]/best"
             opts["postprocessors"] = [
                 {
                     "key": "FFmpegExtractAudio",
@@ -2359,6 +2367,7 @@ async def download_worker(worker_id: int):
                     await bot.send_audio(
                         chat_id,
                         audio=inp,
+                        duration=int((info or {}).get("duration") or 0) or None,
                         title=title[:64],
                         performer=uploader[:64],
                         caption=caption,
