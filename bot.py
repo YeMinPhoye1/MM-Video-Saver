@@ -36,7 +36,8 @@ from aiogram.types import (
 import requests
 import yt_dlp
 
-# Render 512MB RAM အတွက် Deno ကို 128MB (Crash) နဲ့ Unlimited (512MB Freeze) ကြား 192MB မှာ မျှထားမယ်
+# Render 512MB RAM အတွက် JS Runtime Memory ကန့်သတ်ချက်များ
+os.environ.setdefault("NODE_OPTIONS", "--max-old-space-size=96")
 os.environ.setdefault("DENO_V8_FLAGS", "--max-old-space-size=192")
 
 try:
@@ -159,6 +160,35 @@ def free_memory():
             _LIBC.malloc_trim(0)
         except Exception:
             pass
+
+
+def get_yt_js_runtimes() -> dict:
+    """RAM အသက်သာဆုံး QuickJS -> Node.js (96MB) ကို ဦးစားပေးသုံးမည်"""
+    runtimes = {}
+    qjs = shutil.which("qjs") or shutil.which("quickjs")
+    node = shutil.which("node") or shutil.which("nodejs")
+    deno = shutil.which("deno")
+    if qjs:
+        runtimes["quickjs"] = {"path": qjs}
+    if node:
+        runtimes["node"] = {"path": node}
+    if not runtimes and deno:
+        runtimes["deno"] = {"path": deno}
+    return runtimes
+
+
+def get_js_runtime_label() -> str:
+    rt = get_yt_js_runtimes()
+    if not rt:
+        return "❌ None"
+    names = []
+    if "quickjs" in rt:
+        names.append("QuickJS")
+    if "node" in rt:
+        names.append("Node(96MB)")
+    if "deno" in rt:
+        names.append("Deno(192MB)")
+    return "✅ " + " + ".join(names)
 
 
 def bot_signature() -> str:
@@ -1356,8 +1386,8 @@ async def send_stats(message: Message):
 
     mode_str = f"Async Webhook ({webhook_status_msg})" if RENDER_URL else "Local Async Polling"
     has_ffmpeg = "✅" if shutil.which("ffmpeg") else "❌"
-    has_deno = "✅" if shutil.which("deno") else "❌"
     has_gdl = "✅" if shutil.which("gallery-dl") else "❌"
+    js_label = get_js_runtime_label()
     cookie_lines, cookie_src = load_cookie_lines()
     cookie_status = f"✅ ({len(cookie_lines)} lines / {cookie_src})" if cookie_lines else f"❌ ({cookie_src})"
     yt_proxy, yt_proxy_label = get_youtube_proxy(auto_start=False)
@@ -1381,7 +1411,8 @@ async def send_stats(message: Message):
         f"• Total Downloads: {dl_count}\n"
         f"• Watch Alerts: {len(WATCH_IDS)} ဦး\n"
         f"• yt-dlp: {ytdlp_ver}\n"
-        f"• FFmpeg: {has_ffmpeg} | Deno (192MB): {has_deno} | gallery-dl: {has_gdl}\n"
+        f"• FFmpeg: {has_ffmpeg} | gallery-dl: {has_gdl}\n"
+        f"• JS Runtime: {js_label}\n"
         f"• Telethon (2GB): {telethon_status_msg}\n"
         f"• WARP: {warp_status_msg}\n"
         f"• Active YT Proxy: {proxy_status}\n"
@@ -1415,47 +1446,40 @@ async def yt_diagnostic(message: Message):
         tmp_cookie = os.path.join(DOWNLOAD_DIR, f"diag_{uuid.uuid4().hex[:6]}_cookies.txt")
         cookie_path = write_temp_cookie_file(tmp_cookie, cookie_lines)
         logger = YtdlpLogger()
+        js_rt = get_yt_js_runtimes()
         ydl_result = ""
 
+        diag_attempts = [("android_vr", False, ["android_vr"])]
+        if cookie_path:
+            diag_attempts.append(("tv+cookies", True, ["tv"]))
+            diag_attempts.append(("web+cookies", True, ["web"]))
+
         try:
-            opts = {
-                "quiet": True,
-                "no_warnings": False,
-                "logger": logger,
-                "skip_download": True,
-                "socket_timeout": 15,
-                "extractor_args": {"youtube": {"player_client": ["android_vr"]}},
-            }
-            if yt_proxy:
-                opts["proxy"] = yt_proxy
-            else:
-                opts["source_address"] = "0.0.0.0"
+            for d_label, use_ck, d_clients in diag_attempts:
+                try:
+                    opts = {
+                        "quiet": True,
+                        "no_warnings": False,
+                        "logger": logger,
+                        "skip_download": True,
+                        "socket_timeout": 15,
+                        "extractor_args": {"youtube": {"player_client": d_clients}},
+                    }
+                    if js_rt:
+                        opts["js_runtimes"] = js_rt
+                    if use_ck and cookie_path:
+                        opts["cookiefile"] = cookie_path
+                    if yt_proxy:
+                        opts["proxy"] = yt_proxy
+                    else:
+                        opts["source_address"] = "0.0.0.0"
 
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ", download=False)
-                ydl_result = f"✅ OK [android_vr] ({info.get('title', 'Video')[:40]})"
-        except Exception:
-            try:
-                opts2 = {
-                    "quiet": True,
-                    "no_warnings": False,
-                    "logger": logger,
-                    "skip_download": True,
-                    "socket_timeout": 15,
-                    "extractor_args": {"youtube": {"player_client": ["web"]}},
-                }
-                if cookie_path:
-                    opts2["cookiefile"] = cookie_path
-                if yt_proxy:
-                    opts2["proxy"] = yt_proxy
-                else:
-                    opts2["source_address"] = "0.0.0.0"
-
-                with yt_dlp.YoutubeDL(opts2) as ydl:
-                    info = ydl.extract_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ", download=False)
-                    ydl_result = f"✅ OK [web+cookies] ({info.get('title', 'Video')[:40]})"
-            except Exception as e2:
-                ydl_result = f"❌ {str(e2).splitlines()[0][:150]}"
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        info = ydl.extract_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ", download=False)
+                        ydl_result = f"✅ OK [{d_label}] ({info.get('title', 'Video')[:40]})"
+                        break
+                except Exception as e:
+                    ydl_result = f"❌ [{d_label}] {str(e).splitlines()[0][:140]}"
         finally:
             if os.path.exists(tmp_cookie):
                 os.remove(tmp_cookie)
@@ -1463,11 +1487,11 @@ async def yt_diagnostic(message: Message):
 
         warn_text = "\n".join(logger.warnings[:4]) if logger.warnings else "None"
         ytdlp_ver = getattr(yt_dlp.version, "__version__", "unknown")
-        has_deno = "✅" if shutil.which("deno") else "❌"
 
         return (
             f"🧪 YouTube Diagnostic\n"
-            f"• yt-dlp: {ytdlp_ver} | Deno (192MB): {has_deno}\n"
+            f"• yt-dlp: {ytdlp_ver}\n"
+            f"• JS Runtime: {get_js_runtime_label()}\n"
             f"• Webhook: {webhook_status_msg}\n"
             f"• Database: {db_status_msg}\n"
             f"• Telethon (2GB): {telethon_status_msg}\n"
@@ -2057,6 +2081,10 @@ def build_ydl_opts(
     if clients:
         opts["extractor_args"] = {"youtube": {"player_client": clients}}
 
+    js_rt = get_yt_js_runtimes()
+    if js_rt:
+        opts["js_runtimes"] = js_rt
+
     if mode == "mp3":
         if has_ffmpeg:
             opts["format"] = "bestaudio/best"
@@ -2116,6 +2144,7 @@ def _run_ytdlp_download_sync(
     if is_yt:
         yt_proxy, yt_proxy_label = get_youtube_proxy(auto_start=True)
         cookie_lines, _ = load_cookie_lines()
+        # Low-RAM အစီအစဉ်: android_vr -> tv+cookies -> web+cookies (QuickJS/Node 96MB)
         strategies.append(("yt:android_vr", False, ["android_vr"], yt_proxy))
         if cookie_lines:
             strategies.append(("yt:tv+cookies", True, ["tv"], yt_proxy))
@@ -2374,7 +2403,7 @@ async def init_runtime():
     try:
         me = await bot.get_me()
         BOT_USERNAME = me.username or ""
-        print(f"🤖 Bot Ready: @{BOT_USERNAME} (Workers={MAX_WORKERS}, Queue={MAX_QUEUE_SIZE})")
+        print(f"🤖 Bot Ready: @{BOT_USERNAME} (Workers={MAX_WORKERS}, Queue={MAX_QUEUE_SIZE}, JS={get_js_runtime_label()})")
     except Exception as e:
         print(f"[get_me Error]: {e}")
 
