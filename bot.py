@@ -163,19 +163,17 @@ def free_memory():
 
 
 def get_yt_js_runtimes() -> dict:
-    """RAM အသက်သာဆုံး QuickJS -> Node.js (96MB) ကို ဦးစားပေးသုံးမည်"""
-    runtimes = {}
+    """QuickJS ရှိရင် QuickJS တစ်ခုတည်းပဲ ပေးမည် (Node/V8 RAM 250MB+ မစားအောင်)"""
     qjs = shutil.which("qjs") or shutil.which("quickjs")
-    node = shutil.which("node") or shutil.which("nodejs")
-    deno = shutil.which("deno")
     if qjs:
-        runtimes["quickjs"] = {"path": qjs}
+        return {"quickjs": {"path": qjs}}
+    node = shutil.which("node") or shutil.which("nodejs")
     if node:
-        runtimes["node"] = {"path": node}
-    if not runtimes and deno:
-        runtimes["deno"] = {"path": deno}
-    return runtimes
-
+        return {"node": {"path": node}}
+    deno = shutil.which("deno")
+    if deno:
+        return {"deno": {"path": deno}}
+    return {}
 
 def get_js_runtime_label() -> str:
     rt = get_yt_js_runtimes()
