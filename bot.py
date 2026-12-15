@@ -25,13 +25,22 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import (
+    BotCommand,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultArticle,
+    InlineQueryResultCachedAudio,
+    InlineQueryResultCachedVideo,
     InputMediaPhoto,
+    InputTextMessageContent,
     LinkPreviewOptions,
     Message,
+    ReplyParameters,
 )
 import requests
 import yt_dlp
@@ -108,6 +117,17 @@ BROWSER_HEADERS = {
 }
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 DIRECT_CDN_MAX_BYTES = int(19.5 * 1024 * 1024)  # Telegram URL fetch limit = 20MB
+GROUP_AUTO_DOMAINS = (
+    "tiktok.com",
+    "instagram.com",
+    "facebook.com",
+    "fb.watch",
+    "fb.com",
+    "x.com",
+    "twitter.com",
+    "pinterest.com",
+    "pin.it",
+)
 TRACKING_QUERY_PARAMS = {
     "si",
     "feature",
@@ -152,11 +172,16 @@ user_links: dict[str, str] = {}
 user_link_titles: dict[str, str] = {}
 media_cache: dict[str, dict] = {}
 pending_broadcasts: dict[str, dict] = {}
+pending_start_payloads: dict[int, str] = {}
+disabled_auto_groups: set[int] = set()
+recent_group_links: dict[tuple[int, str], float] = {}
 active_user_jobs: set[int] = set()
 queued_job_ids: list[str] = []
 active_workers_count = 0
 direct_cdn_hits = 0
 cache_hits = 0
+group_auto_hits = 0
+inline_query_hits = 0
 broadcast_running = False
 
 warp_proc = None
@@ -479,6 +504,18 @@ def init_database() -> bool:
             with users_lock:
                 total_downloads = max(total_downloads, loaded_downloads)
 
+            try:
+                grp_doc = client.collection("bot_meta").document("group_settings").get()
+                if grp_doc.exists:
+                    raw_disabled = (grp_doc.to_dict() or {}).get("disabled_groups") or []
+                    with users_lock:
+                        disabled_auto_groups.clear()
+                        for gid in raw_disabled:
+                            if isinstance(gid, int):
+                                disabled_auto_groups.add(gid)
+            except Exception as ge:
+                print(f"[Firestore Group Settings Load Error]: {ge}")
+
             firestore_db = client
             db_status_msg = f"✅ Firebase Firestore ({src})"
             print(f"✅ Firebase Firestore ချိတ်ဆက်ပြီးပါပြီ (Users: {user_count}, Downloads: {total_downloads})")
@@ -709,6 +746,40 @@ def save_sent_message_cache(url: str, mode: str, quality: str, sent_msg: Message
         save_media_cache(url, mode, quality, file_id, media_type, title, size_mb=size_mb)
 
 
+def _save_disabled_groups_firestore_sync(snapshot: list[int]):
+    if firestore_db is None:
+        return
+    try:
+        firestore_db.collection("bot_meta").document("group_settings").set(
+            {"disabled_groups": snapshot, "updated_at": datetime.now(timezone.utc).isoformat()},
+            merge=True,
+        )
+    except Exception as e:
+        print(f"[Firestore Group Settings Save Error]: {e}")
+
+
+def make_reply_params(reply_to_msg_id: int | None) -> ReplyParameters | None:
+    if not reply_to_msg_id:
+        return None
+    return ReplyParameters(message_id=reply_to_msg_id, allow_sending_without_reply=True)
+
+
+async def find_cached_entry_for_key(cache_key: str, check_firestore: bool = True) -> dict | None:
+    with cache_lock:
+        entry = media_cache.get(cache_key)
+    if entry:
+        return entry
+    if check_firestore and firestore_db is not None:
+        entry = await asyncio.to_thread(_fetch_cache_firestore_sync, cache_key)
+        if entry:
+            with cache_lock:
+                if len(media_cache) >= 1000:
+                    media_cache.pop(next(iter(media_cache)), None)
+                media_cache[cache_key] = entry
+            return entry
+    return None
+
+
 async def try_send_cached_media(
     chat_id: int,
     user_id: int,
@@ -716,6 +787,7 @@ async def try_send_cached_media(
     url: str,
     mode: str,
     quality: str,
+    reply_to_msg_id: int | None = None,
 ) -> bool:
     global cache_hits
 
@@ -744,13 +816,20 @@ async def try_send_cached_media(
         else f"🎬 {title} ({q_tag}){bot_signature()}"
     )
 
+    reply_params = make_reply_params(reply_to_msg_id)
     try:
         if media_type == "audio":
-            await bot.send_audio(chat_id, audio=file_id, caption=caption)
+            await bot.send_audio(chat_id, audio=file_id, caption=caption, reply_parameters=reply_params)
         elif media_type == "video":
-            await bot.send_video(chat_id, video=file_id, caption=caption, supports_streaming=True)
+            await bot.send_video(
+                chat_id,
+                video=file_id,
+                caption=caption,
+                supports_streaming=True,
+                reply_parameters=reply_params,
+            )
         else:
-            await bot.send_document(chat_id, document=file_id, caption=caption)
+            await bot.send_document(chat_id, document=file_id, caption=caption, reply_parameters=reply_params)
 
         cache_hits += 1
         record_download_stat(user_id)
@@ -828,7 +907,10 @@ async def upload_via_telethon(
                 try:
                     entity = await client.get_input_entity(chat_id)
                 except Exception:
-                    entity = InputPeerUser(chat_id, 0)
+                    if chat_id > 0:
+                        entity = InputPeerUser(chat_id, 0)
+                    else:
+                        raise RuntimeError("Group/Channel တွင် 50MB+ Telethon Peer မတွေ့ပါ (Private မှ ဒေါင်းပါ)")
 
             duration = int((info or {}).get("duration") or 0)
             width = int((info or {}).get("width") or 0)
@@ -1060,6 +1142,26 @@ def is_direct_image_url(url: str) -> bool:
     try:
         path = (urlparse(url).path or "").lower()
         return path.endswith(IMAGE_EXTS)
+    except Exception:
+        return False
+
+
+def is_youtube_shorts_url(url: str) -> bool:
+    try:
+        p = urlparse(url)
+        host = (p.hostname or "").lower()
+        path = (p.path or "").lower()
+        return (host == "youtube.com" or host.endswith(".youtube.com")) and "/shorts/" in path
+    except Exception:
+        return False
+
+
+def is_group_auto_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+        if any(host == d or host.endswith("." + d) for d in GROUP_AUTO_DOMAINS):
+            return True
+        return is_youtube_shorts_url(url)
     except Exception:
         return False
 
@@ -1451,8 +1553,10 @@ async def try_direct_cdn_send(
     url: str,
     mode: str,
     quality: str,
+    reply_to_msg_id: int | None = None,
 ) -> bool:
     global direct_cdn_hits
+    reply_params = make_reply_params(reply_to_msg_id)
 
     if is_youtube_url(url):
         return False
@@ -1481,6 +1585,7 @@ async def try_direct_cdn_send(
                     title=title[:64],
                     performer=author,
                     caption=caption,
+                    reply_parameters=reply_params,
                 )
                 save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=(size_b or 0) / (1024 * 1024))
                 direct_cdn_hits += 1
@@ -1519,6 +1624,7 @@ async def try_direct_cdn_send(
                         video=vid_url,
                         caption=caption,
                         supports_streaming=True,
+                        reply_parameters=reply_params,
                     )
                     save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=(size_b or 0) / (1024 * 1024))
                     direct_cdn_hits += 1
@@ -1558,6 +1664,7 @@ async def try_direct_cdn_send(
                 video=direct_url,
                 caption=caption,
                 supports_streaming=True,
+                reply_parameters=reply_params,
             )
             save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=(size_b or 0) / (1024 * 1024))
             direct_cdn_hits += 1
@@ -1933,11 +2040,63 @@ async def send_my_id(message: Message):
     )
 
 
+@dp.message(Command("autogroup"))
+async def handle_autogroup_cmd(message: Message):
+    if not message.from_user:
+        return
+
+    if message.chat.type not in ("group", "supergroup"):
+        await message.reply(
+            "👥 <b>Group Auto-Downloader အသုံးပြုနည်း</b>\n\n"
+            "ဒီ Bot ကို Telegram Group ထဲ ထည့်ထားပြီး <b>Admin</b> ပေးထားရင် (သို့ @BotFather မှာ Group Privacy ပိတ်ထားရင်) "
+            "Group ထဲ ဘယ်သူမဆို <b>TikTok, Instagram, Facebook, X, Pinterest, YouTube Shorts</b> Link ချလိုက်တာနဲ့ Bot က အလိုအလျောက် ဒေါင်းပေးပါတယ်။\n\n"
+            "Group ထဲမှာ အဖွင့်/အပိတ် လုပ်ချင်ရင် <code>/autogroup on</code> သို့ <code>/autogroup off</code> ကို Group ထဲမှာ ရိုက်ပို့ပါ။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    is_allowed_toggle = message.from_user.id in OWNER_IDS
+    if not is_allowed_toggle:
+        try:
+            member = await bot.get_chat_member(message.chat.id, message.from_user.id)
+            is_allowed_toggle = member.status in ("administrator", "creator")
+        except Exception:
+            is_allowed_toggle = False
+
+    if not is_allowed_toggle:
+        await message.reply("⛔ Group Admin သို့မဟုတ် Bot Owner သာ <code>/autogroup</code> ကို ပြောင်းနိုင်ပါတယ်။", parse_mode=ParseMode.HTML)
+        return
+
+    parts = (message.text or "").split()
+    arg = parts[1].lower() if len(parts) > 1 else ""
+
+    if arg in ("off", "disable", "0"):
+        with users_lock:
+            disabled_auto_groups.add(message.chat.id)
+            snapshot = sorted(disabled_auto_groups)
+        asyncio.create_task(asyncio.to_thread(_save_disabled_groups_firestore_sync, snapshot))
+        await message.reply("🔕 ဒီ Group မှာ Auto-Downloader ကို <b>ပိတ်လိုက်ပါပြီ</b>။ ပြန်ဖွင့်ချင်ရင် <code>/autogroup on</code> ရိုက်ပါ။", parse_mode=ParseMode.HTML)
+    elif arg in ("on", "enable", "1"):
+        with users_lock:
+            disabled_auto_groups.discard(message.chat.id)
+            snapshot = sorted(disabled_auto_groups)
+        asyncio.create_task(asyncio.to_thread(_save_disabled_groups_firestore_sync, snapshot))
+        await message.reply("🔔 ဒီ Group မှာ Auto-Downloader ကို <b>ဖွင့်လိုက်ပါပြီ</b>! TikTok / IG / FB / X / Shorts Link တွေ ချလိုက်ရင် အလိုအလျောက် ဒေါင်းပေးပါမယ်။", parse_mode=ParseMode.HTML)
+    else:
+        status_txt = "❌ OFF (ပိတ်ထားသည်)" if message.chat.id in disabled_auto_groups else "✅ ON (ဖွင့်ထားသည်)"
+        await message.reply(
+            f"👥 <b>Group Auto-Downloader Status:</b> {status_txt}\n\n"
+            f"• ဖွင့်ရန်: <code>/autogroup on</code>\n"
+            f"• ပိတ်ရန်: <code>/autogroup off</code>",
+            parse_mode=ParseMode.HTML,
+        )
+
+
 @dp.message(Command("search"))
 async def handle_search_cmd(message: Message):
     if not message.from_user:
         return
-    if not await is_user_allowed(message.from_user):
+    if message.chat.type == "private" and not await is_user_allowed(message.from_user):
         await send_force_sub_prompt(message.chat.id)
         return
 
@@ -1981,11 +2140,12 @@ async def send_stats(message: Message):
         ram_cache_count = len(media_cache)
 
     await message.reply(
-        f"📊 Bot Status (VPS Pro • Search + Cache)\n"
+        f"📊 Bot Status (VPS Pro • All-in-One)\n"
         f"• Mode: {mode_str}\n"
         f"• Workers: {active_workers_count}/{MAX_WORKERS} busy | Queue: {q_size}/{MAX_QUEUE_SIZE}\n"
         f"• Cache Hits (1s): {cache_hits} (RAM: {ram_cache_count})\n"
         f"• Direct CDN Hits (0MB): {direct_cdn_hits}\n"
+        f"• Group Auto-DL: {group_auto_hits} | Inline Searches: {inline_query_hits}\n"
         f"• Database: {db_status_msg}\n"
         f"• Users: {total_u} ဦး (Verified: {verified_u} | Blocked: {blocked_u})\n"
         f"• Total Downloads: {dl_count}\n"
@@ -1997,7 +2157,7 @@ async def send_stats(message: Message):
         f"• WARP: {warp_status_msg}\n"
         f"• Active YT Proxy: {proxy_status}\n"
         f"• Cookies: {cookie_status}\n"
-        f"• Owner Tools: /setcookies | /update | /ytcheck | /broadcast"
+        f"• Owner Tools: /setcookies | /update | /ytcheck | /broadcast | /autogroup"
     )
 
 
@@ -2093,19 +2253,326 @@ async def yt_diagnostic(message: Message):
     asyncio.create_task(_task())
 
 
+async def execute_start_payload(chat_id: int, user, payload: str) -> bool:
+    if not payload:
+        return False
+
+    if payload.startswith("ytm4a_"):
+        vid_id = payload[6:].strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid_id):
+            return False
+        url = f"https://www.youtube.com/watch?v={vid_id}"
+        link_id = store_user_link(url)
+        user_id = user.id
+        if user_id not in OWNER_IDS and user_id in active_user_jobs:
+            await bot.send_message(chat_id, "⏳ သင့်အရင်ဖိုင် ဒေါင်းနေဆဲမို့ ပြီးမှ နောက်တစ်ခု ထပ်နှိပ်ပေးပါ!")
+            return True
+        active_user_jobs.add(user_id)
+        status_msg = await bot.send_message(chat_id, "⏳ Audio (M4A) ကို စတင်ချိတ်ဆက်နေပါတယ်... ခဏစောင့်ပါ။")
+        asyncio.create_task(
+            process_media_request(chat_id, user_id, user.username, status_msg.message_id, url, "mp3", "m4a", link_id)
+        )
+        return True
+
+    if payload.startswith("yt_"):
+        vid_id = payload[3:].strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid_id):
+            return False
+        url = f"https://www.youtube.com/watch?v={vid_id}"
+        link_id = store_user_link(url)
+        await bot.send_message(
+            chat_id,
+            f"🎬 YouTube Link: {url}\n\n📥 ဘယ် Format နဲ့ ဒေါင်းချင်ပါသလဲ?",
+            reply_markup=build_main_menu(link_id),
+            link_preview_options=LinkPreviewOptions(is_disabled=False),
+        )
+        return True
+
+    return False
+
+
+async def handle_group_auto_download(message: Message, url: str):
+    global group_auto_hits
+    chat_id = message.chat.id
+    user_id = message.from_user.id
+    username = message.from_user.username
+    reply_msg_id = message.message_id
+
+    if is_tiktok_url(url):
+        data = await fetch_tikwm_data(url)
+        if data and data.get("images"):
+            status_msg = await message.reply("⏳ TikTok ပုံများကို ဒေါင်းနေပါတယ်...")
+            group_auto_hits += 1
+            await download_and_send_photos(
+                chat_id,
+                user_id,
+                status_msg.message_id,
+                url,
+                silent_fail=True,
+                reply_to_msg_id=reply_msg_id,
+            )
+            return
+
+    if user_id not in OWNER_IDS and user_id in active_user_jobs:
+        return
+
+    active_user_jobs.add(user_id)
+    link_id = store_user_link(url)
+    try:
+        status_msg = await message.reply("⏳ ဗီဒီယိုကို Auto ဒေါင်းနေပါတယ်...")
+    except Exception:
+        active_user_jobs.discard(user_id)
+        return
+
+    group_auto_hits += 1
+    await process_media_request(
+        chat_id,
+        user_id,
+        username,
+        status_msg.message_id,
+        url,
+        "video",
+        "720",
+        link_id,
+        silent_fail=True,
+        reply_to_msg_id=reply_msg_id,
+    )
+
+
+@dp.inline_query()
+async def handle_inline_query(inline_query: InlineQuery):
+    global inline_query_hits
+    inline_query_hits += 1
+
+    query = (inline_query.query or "").strip()
+    bot_uname = BOT_USERNAME
+    if not bot_uname:
+        try:
+            bot_uname = (await bot.get_me()).username or ""
+        except Exception:
+            bot_uname = ""
+
+    results = []
+
+    if len(query) < 2:
+        results.append(
+            InlineQueryResultArticle(
+                id="help_hint",
+                title="🔎 သီချင်းနာမည် ရိုက်ရှာပါ (ဥပမာ: လေပြေလေညင်း)",
+                description="YouTube သီချင်းနာမည် သို့မဟုတ် YouTube Link ရိုက်ထည့်ပါ",
+                input_message_content=InputTextMessageContent(
+                    message_text=(
+                        f"🎵 <b>All-in-One Downloader Bot</b>\n\n"
+                        f"Chat တိုင်းမှာ <code>@{bot_uname} သီချင်းနာမည်</code> လို့ ရိုက်ပြီး သီချင်းရှာပို့နိုင်ပါတယ်။"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                ),
+            )
+        )
+        with cache_lock:
+            cached_audios = [
+                (k, v)
+                for k, v in list(media_cache.items())[::-1]
+                if v.get("media_type") == "audio" and v.get("file_id")
+            ][:5]
+        for idx, (ck, entry) in enumerate(cached_audios, start=1):
+            c_title = (entry.get("title") or "Audio")[:100]
+            c_q = format_quality_tag(entry.get("mode", "mp3"), entry.get("quality", "m4a"))
+            results.append(
+                InlineQueryResultCachedAudio(
+                    id=f"recent_{idx}_{ck[:24]}",
+                    audio_file_id=entry["file_id"],
+                    caption=f"🎵 {c_title} ({c_q}){bot_signature()}",
+                )
+            )
+        try:
+            await inline_query.answer(results, cache_time=5, is_personal=False)
+        except Exception as e:
+            print(f"[Inline Empty Answer Error]: {e}")
+        return
+
+    # Case A: Direct YouTube URL pasted in Inline Mode
+    direct_url = extract_first_url(query)
+    if direct_url and is_youtube_url(direct_url):
+        yt_id = extract_youtube_id(direct_url)
+        if yt_id:
+            for q in ("m4a", "320", "192", "128"):
+                entry = await find_cached_entry_for_key(f"yt_{yt_id}_mp3_{q}", check_firestore=(q == "m4a"))
+                if entry and entry.get("media_type") == "audio" and entry.get("file_id"):
+                    c_title = (entry.get("title") or "Audio")[:100]
+                    c_q = format_quality_tag("mp3", q)
+                    results.append(
+                        InlineQueryResultCachedAudio(
+                            id=f"ca_{yt_id}_{q}",
+                            audio_file_id=entry["file_id"],
+                            caption=f"🎵 {c_title} ({c_q}){bot_signature()}",
+                        )
+                    )
+                    break
+
+            for q in ("720", "1080", "480", "360"):
+                entry = await find_cached_entry_for_key(f"yt_{yt_id}_video_{q}", check_firestore=(q == "720"))
+                if entry and entry.get("media_type") == "video" and entry.get("file_id"):
+                    c_title = (entry.get("title") or "Video")[:64]
+                    results.append(
+                        InlineQueryResultCachedVideo(
+                            id=f"cv_{yt_id}_{q}",
+                            video_file_id=entry["file_id"],
+                            title=f"🎬 {c_title} ({q}p • Instant)",
+                            description="Cache ရှိပြီးသားမို့ ၁ စက္ကန့်အတွင်း တန်းပို့နိုင်ပါတယ်",
+                            caption=f"🎬 {c_title} ({q}p){bot_signature()}",
+                        )
+                    )
+                    break
+
+            kb = (
+                InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(text="⚡ M4A တန်းဒေါင်းမယ်", url=f"https://t.me/{bot_uname}?start=ytm4a_{yt_id}"),
+                            InlineKeyboardButton(text="🎬 Quality ရွေးမယ်", url=f"https://t.me/{bot_uname}?start=yt_{yt_id}"),
+                        ]
+                    ]
+                )
+                if bot_uname
+                else None
+            )
+            results.append(
+                InlineQueryResultArticle(
+                    id=f"ytlink_{yt_id}",
+                    title="🎬 YouTube Link မျှဝေရန် / ဒေါင်းရန်",
+                    description="နှိပ်ပြီး Chat ထဲ ပို့နိုင်ပါတယ် (1-Tap M4A / Video ခလုတ်ပါမည်)",
+                    thumbnail_url=f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg",
+                    input_message_content=InputTextMessageContent(
+                        message_text=f"🎬 <b>YouTube Media</b>\n🔗 https://youtu.be/{yt_id}{bot_signature()}",
+                        parse_mode=ParseMode.HTML,
+                    ),
+                    reply_markup=kb,
+                )
+            )
+            try:
+                await inline_query.answer(results[:10], cache_time=15, is_personal=False)
+            except Exception as e:
+                print(f"[Inline YT URL Answer Error]: {e}")
+            return
+
+    # Case B: YouTube Song / Video Search in Inline Mode
+    try:
+        async with extract_semaphore:
+            items = await asyncio.wait_for(asyncio.to_thread(_search_youtube_sync, query, 6), timeout=8.5)
+    except Exception as e:
+        print(f"[Inline Search Timeout/Error]: {e}")
+        items = []
+
+    if not items:
+        results.append(
+            InlineQueryResultArticle(
+                id="no_res",
+                title="❌ ရှာမတွေ့ပါ",
+                description="သီချင်းနာမည် စာလုံးပေါင်း ပြန်စစ်ကြည့်ပါ",
+                input_message_content=InputTextMessageContent(
+                    message_text=f"🔎 <b>{html.escape(query[:80])}</b> — ရှာမတွေ့ပါ။",
+                    parse_mode=ParseMode.HTML,
+                ),
+            )
+        )
+        try:
+            await inline_query.answer(results, cache_time=5, is_personal=False)
+        except Exception:
+            pass
+        return
+
+    for idx, item in enumerate(items, start=1):
+        vid_id = extract_youtube_id(item["url"])
+        title = item["title"]
+        channel = item["channel"] or "YouTube"
+        dur = item["duration"]
+        dur_badge = f"⏱ {dur} • " if dur else ""
+
+        # Cached Audio ရှိပြီးသားဆို Chat ထဲ တိုက်ရိုက်ဖွင့်လို့ရတဲ့ Audio ဖိုင်အနေနဲ့ ထိပ်ဆုံးပြမည်
+        cached_audio = None
+        cached_q = "m4a"
+        if vid_id:
+            for q in ("m4a", "320", "192", "128"):
+                ent = await find_cached_entry_for_key(f"yt_{vid_id}_mp3_{q}", check_firestore=(q == "m4a"))
+                if ent and ent.get("media_type") == "audio" and ent.get("file_id"):
+                    cached_audio = ent
+                    cached_q = q
+                    break
+
+        if cached_audio and vid_id:
+            c_q = format_quality_tag("mp3", cached_q)
+            results.append(
+                InlineQueryResultCachedAudio(
+                    id=f"ica_{idx}_{vid_id}",
+                    audio_file_id=cached_audio["file_id"],
+                    caption=f"🎵 {title[:100]} ({c_q}){bot_signature()}",
+                )
+            )
+            continue
+
+        kb = (
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="⚡ M4A တန်းဒေါင်းမယ်", url=f"https://t.me/{bot_uname}?start=ytm4a_{vid_id}"),
+                        InlineKeyboardButton(text="🎬 Video / MP3", url=f"https://t.me/{bot_uname}?start=yt_{vid_id}"),
+                    ]
+                ]
+            )
+            if (bot_uname and vid_id)
+            else None
+        )
+        dur_line = f" ({dur})" if dur else ""
+        results.append(
+            InlineQueryResultArticle(
+                id=f"art_{idx}_{vid_id or uuid.uuid4().hex[:6]}",
+                title=title[:64],
+                description=f"{dur_badge}{channel[:32]} • နှိပ်ပြီး ပို့ / ဒေါင်းနိုင်ပါတယ်",
+                thumbnail_url=f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg" if vid_id else None,
+                input_message_content=InputTextMessageContent(
+                    message_text=(
+                        f"🎵 <b>{html.escape(title[:100])}</b>{dur_line}\n"
+                        f"👤 {html.escape(channel[:64])}\n"
+                        f"🔗 {item['url']}{bot_signature()}"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                ),
+                reply_markup=kb,
+            )
+        )
+
+    try:
+        await inline_query.answer(results[:10], cache_time=15, is_personal=False)
+    except Exception as e:
+        print(f"[Inline Search Answer Error]: {e}")
+
+
 @dp.message(Command("start", "help"))
 async def send_welcome(message: Message):
     if not message.from_user:
         return
     notify_if_watched(message.from_user, f"Bot ကို ဝင်သုံးသည် ({message.text})")
-    if not await is_user_allowed(message.from_user):
+
+    cmd_parts = (message.text or "").split(None, 1)
+    start_payload = cmd_parts[1].strip() if (cmd_parts and cmd_parts[0].startswith("/start") and len(cmd_parts) > 1) else ""
+
+    if message.chat.type == "private" and not await is_user_allowed(message.from_user):
+        if start_payload:
+            pending_start_payloads[message.from_user.id] = start_payload
         await send_force_sub_prompt(message.chat.id)
         return
 
+    if start_payload and await execute_start_payload(message.chat.id, message.from_user, start_payload):
+        return
+
+    inline_hint = f"<code>@{BOT_USERNAME} သီချင်းနာမည်</code>" if BOT_USERNAME else "<code>@bot သီချင်းနာမည်</code>"
     welcome_text = (
         "မင်္ဂလာပါ! 🎬🎵🖼 All-in-One Downloader Bot မှ ကြိုဆိုပါတယ်။\n\n"
         "• <b>Link ပို့ပြီးဒေါင်းရန်:</b> TikTok, Facebook, Instagram, Pinterest, X နဲ့ YouTube Link တွေကို ပို့လိုက်ပါ။\n"
-        "• <b>သီချင်းနာမည်ရိုက်ရှာရန်:</b> Link မရှိလည်း သီချင်းနာမည် (ဥပမာ— <code>လေပြေလေညင်း Richal</code>) ရိုက်ပို့လိုက်ရုံနဲ့ YouTube ကနေ ရှာပြီး တန်းဒေါင်းနိုင်ပါတယ်။\n\n"
+        "• <b>သီချင်းနာမည်ရိုက်ရှာရန်:</b> Link မရှိလည်း သီချင်းနာမည် (ဥပမာ— <code>လေပြေလေညင်း Richal</code>) ရိုက်ပို့ရုံနဲ့ YouTube ကနေ ရှာပြီး တန်းဒေါင်းနိုင်ပါတယ်။\n"
+        f"• <b>Inline Mode:</b> ဘယ် Chat မှာမဆို {inline_hint} လို့ ရိုက်ပြီး သီချင်းရှာပို့နိုင်ပါတယ်။\n"
+        "• <b>Group Auto-DL:</b> Bot ကို Group ထဲ ထည့်ထားရင် TikTok / IG / FB / X / Shorts Link တွေကို အလိုအလျောက် ဒေါင်းပေးပါတယ်။\n\n"
         "<b>Video (MP4)</b>, <b>Music (M4A/MP3)</b> နဲ့ <b>Photo / Slideshow / Thumbnail</b> တွေကို 2GB အထိ Free ဒေါင်းနိုင်ပါတယ်။"
     )
     await message.reply(
@@ -2121,6 +2588,28 @@ async def handle_link_or_search(message: Message):
         return
     text = (message.text or "").strip()
     if not text or text.startswith("/"):
+        return
+
+    # Group / Supergroup Auto-Downloader (ပုံမှန်စကားပြောနေတာတွေကို မနှောင့်ယှက်ဘဲ Social Video Link တွေပဲ Auto ဒေါင်းမည်)
+    if message.chat.type in ("group", "supergroup"):
+        if message.chat.id in disabled_auto_groups:
+            return
+        url = extract_first_url(text)
+        if not url or not is_group_auto_url(url):
+            return
+
+        now = time.time()
+        dedupe_key = (message.chat.id, normalize_url_for_cache(url))
+        if now - recent_group_links.get(dedupe_key, 0.0) < 15.0:
+            return
+        recent_group_links[dedupe_key] = now
+        if len(recent_group_links) > 300:
+            cutoff = now - 60.0
+            for k in [k for k, ts in recent_group_links.items() if ts < cutoff]:
+                recent_group_links.pop(k, None)
+
+        notify_if_watched(message.from_user, f"Group ({message.chat.title}) တွင် Link ပို့သည်: {url[:200]}")
+        asyncio.create_task(handle_group_auto_download(message, url))
         return
 
     notify_if_watched(message.from_user, f"စာ/Link ပို့သည်: {text[:200]}")
@@ -2176,6 +2665,9 @@ async def handle_callbacks(call: CallbackQuery):
                 chat_id,
                 msg_id,
             )
+            pending_pl = pending_start_payloads.pop(user_id, None)
+            if pending_pl:
+                await execute_start_payload(chat_id, call.from_user, pending_pl)
         else:
             await call.answer("❌ Channel ကို အရင် Join ပေးပါဦး!", show_alert=True)
         return
@@ -2265,7 +2757,7 @@ async def handle_callbacks(call: CallbackQuery):
 
     # Download Trigger
     if parts[0] == "dl" and len(parts) == 4:
-        if not await is_user_allowed(call.from_user):
+        if call.message.chat.type == "private" and not await is_user_allowed(call.from_user):
             await call.answer("❌ Channel ကို အရင် Join ပါ!", show_alert=True)
             await send_force_sub_prompt(chat_id)
             return
@@ -2308,26 +2800,38 @@ async def process_media_request(
     mode: str,
     quality: str,
     link_id: str,
+    silent_fail: bool = False,
+    reply_to_msg_id: int | None = None,
 ):
     handed_to_worker = False
     try:
         # 1) Telegram file_id Cache ရှိပြီးသားဆို ၁ စက္ကန့်အတွင်း တန်းပို့မည်
-        sent_from_cache = await try_send_cached_media(chat_id, user_id, msg_id, url, mode, quality)
+        sent_from_cache = await try_send_cached_media(
+            chat_id, user_id, msg_id, url, mode, quality, reply_to_msg_id=reply_to_msg_id
+        )
         if sent_from_cache:
             return
 
         # 2) Direct CDN Fast-Path (TikTok / Direct MP4)
-        sent_directly = await try_direct_cdn_send(chat_id, user_id, msg_id, url, mode, quality)
+        sent_directly = await try_direct_cdn_send(
+            chat_id, user_id, msg_id, url, mode, quality, reply_to_msg_id=reply_to_msg_id
+        )
         if sent_directly:
             return
 
         # 3) Worker Queue (yt-dlp + FFmpeg + Telethon 2GB)
         if download_queue.full():
-            await safe_edit_text(
-                "⚠️ လက်ရှိ အသုံးပြုသူ များနေပါတယ် (Queue ပြည့်နေပါပြီ)။ ၁ မိနစ်နေမှ ပြန်စမ်းပေးပါ။",
-                chat_id,
-                msg_id,
-            )
+            if silent_fail:
+                try:
+                    await bot.delete_message(chat_id, msg_id)
+                except Exception:
+                    pass
+            else:
+                await safe_edit_text(
+                    "⚠️ လက်ရှိ အသုံးပြုသူ များနေပါတယ် (Queue ပြည့်နေပါပြီ)။ ၁ မိနစ်နေမှ ပြန်စမ်းပေးပါ။",
+                    chat_id,
+                    msg_id,
+                )
             return
 
         job_id = uuid.uuid4().hex[:8]
@@ -2342,11 +2846,19 @@ async def process_media_request(
                 msg_id,
             )
 
-        await download_queue.put((job_id, chat_id, user_id, username, msg_id, url, mode, quality, link_id))
+        await download_queue.put(
+            (job_id, chat_id, user_id, username, msg_id, url, mode, quality, link_id, silent_fail, reply_to_msg_id)
+        )
         handed_to_worker = True
     except Exception as e:
         print(f"[Process Media Error]: {e}")
-        await safe_edit_text("❌ ချိတ်ဆက်ရာတွင် အမှားဖြစ်သွားပါတယ်။ ပြန်စမ်းကြည့်ပါ။", chat_id, msg_id)
+        if silent_fail:
+            try:
+                await bot.delete_message(chat_id, msg_id)
+            except Exception:
+                pass
+        else:
+            await safe_edit_text("❌ ချိတ်ဆက်ရာတွင် အမှားဖြစ်သွားပါတယ်။ ပြန်စမ်းကြည့်ပါ။", chat_id, msg_id)
     finally:
         if not handed_to_worker:
             active_user_jobs.discard(user_id)
@@ -2596,7 +3108,14 @@ async def send_single_local_image(chat_id: int, file_path: str, caption: str | N
     await bot.send_document(chat_id, document=FSInputFile(file_path), caption=caption)
 
 
-async def download_and_send_photos(chat_id: int, user_id: int, msg_id: int, url: str):
+async def download_and_send_photos(
+    chat_id: int,
+    user_id: int,
+    msg_id: int,
+    url: str,
+    silent_fail: bool = False,
+    reply_to_msg_id: int | None = None,
+):
     if await try_send_direct_photo_urls(chat_id, user_id, msg_id, url):
         return
 
@@ -2607,6 +3126,12 @@ async def download_and_send_photos(chat_id: int, user_id: int, msg_id: int, url:
             image_files, debug_notes = await asyncio.to_thread(_download_photos_server_sync, photo_dir, url)
 
             if not image_files:
+                if silent_fail:
+                    try:
+                        await bot.delete_message(chat_id, msg_id)
+                    except Exception:
+                        pass
+                    return
                 msg = "❌ ဒီ Link ထဲမှာ ဒေါင်းလို့ရမယ့် ပုံရှာမတွေ့ပါ (Private Post ဖြစ်နေနိုင်ပါတယ်)။"
                 if user_id in OWNER_IDS and debug_notes:
                     msg += "\n\n🛠 Owner Debug:\n" + "\n".join(debug_notes[:3])
@@ -2880,7 +3405,19 @@ async def download_worker(worker_id: int):
     print(f"👷 Download Worker #{worker_id} အဆင်သင့်ဖြစ်ပါပြီ")
 
     while True:
-        job_id, chat_id, user_id, username, msg_id, url, mode, quality, link_id = await download_queue.get()
+        (
+            job_id,
+            chat_id,
+            user_id,
+            username,
+            msg_id,
+            url,
+            mode,
+            quality,
+            link_id,
+            silent_fail,
+            reply_to_msg_id,
+        ) = await download_queue.get()
         if job_id in queued_job_ids:
             queued_job_ids.remove(job_id)
 
@@ -2909,6 +3446,13 @@ async def download_worker(worker_id: int):
             all_warnings = res["all_warnings"]
 
             if attempt_errors or not file_path or not os.path.exists(file_path):
+                if silent_fail:
+                    try:
+                        await bot.delete_message(chat_id, msg_id)
+                    except Exception:
+                        pass
+                    continue
+
                 combined_lower = "\n".join(attempt_errors + all_warnings).lower()
                 if "429" in combined_lower or "too many requests" in combined_lower:
                     msg = "❌ YouTube က လက်ရှိ WARP/Proxy IP ကို ခဏကန့်သတ်ထားပါတယ် (HTTP 429)။"
@@ -2972,6 +3516,7 @@ async def download_worker(worker_id: int):
             else:
                 await safe_edit_text(f"📤 ဖိုင်ပို့နေပါတယ် ({file_size_mb:.1f} MB)...", chat_id, msg_id)
                 inp = FSInputFile(file_path)
+                reply_params = make_reply_params(reply_to_msg_id)
                 if mode == "mp3":
                     sent_msg = await bot.send_audio(
                         chat_id,
@@ -2980,6 +3525,7 @@ async def download_worker(worker_id: int):
                         title=title[:64],
                         performer=uploader[:64],
                         caption=caption,
+                        reply_parameters=reply_params,
                     )
                 else:
                     sent_msg = await bot.send_video(
@@ -2987,6 +3533,7 @@ async def download_worker(worker_id: int):
                         video=inp,
                         caption=caption,
                         supports_streaming=True,
+                        reply_parameters=reply_params,
                     )
                 save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=file_size_mb)
 
@@ -2998,13 +3545,25 @@ async def download_worker(worker_id: int):
 
         except asyncio.TimeoutError:
             print(f"[Worker #{worker_id} Timeout]: {url}")
-            await safe_edit_text("⏱ ဒေါင်းလုဒ်ဆွဲချိန် ကြာလွန်းနေလို့ ရပ်လိုက်ပါတယ်။ ခဏနေမှ ပြန်စမ်းပေးပါ။", chat_id, msg_id)
+            if silent_fail:
+                try:
+                    await bot.delete_message(chat_id, msg_id)
+                except Exception:
+                    pass
+            else:
+                await safe_edit_text("⏱ ဒေါင်းလုဒ်ဆွဲချိန် ကြာလွန်းနေလို့ ရပ်လိုက်ပါတယ်။ ခဏနေမှ ပြန်စမ်းပေးပါ။", chat_id, msg_id)
         except Exception as e:
             print(f"[Worker #{worker_id} Error]: {e}")
-            err_msg = "❌ ဖိုင်ပို့ရာတွင် အမှားဖြစ်သွားပါတယ်။ ပြန်စမ်းကြည့်ပါ။"
-            if user_id in OWNER_IDS:
-                err_msg += f"\n\n🛠 Owner Debug:\n{str(e)[:250]}"
-            await safe_edit_text(err_msg, chat_id, msg_id)
+            if silent_fail:
+                try:
+                    await bot.delete_message(chat_id, msg_id)
+                except Exception:
+                    pass
+            else:
+                err_msg = "❌ ဖိုင်ပို့ရာတွင် အမှားဖြစ်သွားပါတယ်။ ပြန်စမ်းကြည့်ပါ။"
+                if user_id in OWNER_IDS:
+                    err_msg += f"\n\n🛠 Owner Debug:\n{str(e)[:250]}"
+                await safe_edit_text(err_msg, chat_id, msg_id)
         finally:
             cleanup_temp_files(file_prefix)
             active_user_jobs.discard(user_id)
@@ -3044,12 +3603,40 @@ async def init_runtime():
     except Exception as e:
         print(f"[get_me Error]: {e}")
 
+    asyncio.create_task(setup_bot_commands())
     asyncio.create_task(asyncio.to_thread(init_database))
     if not PROXY_URL:
         asyncio.create_task(asyncio.to_thread(start_warp_proxy))
 
     for i in range(MAX_WORKERS):
         asyncio.create_task(download_worker(i + 1))
+
+
+async def setup_bot_commands():
+    default_cmds = [
+        BotCommand(command="start", description="Bot စတင်အသုံးပြုရန်"),
+        BotCommand(command="search", description="YouTube သီချင်း / ဗီဒီယို ရှာရန်"),
+        BotCommand(command="help", description="အသုံးပြုနည်း ကြည့်ရန်"),
+        BotCommand(command="myid", description="မိမိ Telegram ID ကြည့်ရန်"),
+    ]
+    owner_cmds = default_cmds + [
+        BotCommand(command="stats", description="Bot အခြေအနေ စစ်ရန် (Owner)"),
+        BotCommand(command="ytcheck", description="YouTube + WARP စစ်ရန် (Owner)"),
+        BotCommand(command="setcookies", description="Cookies အသစ်လဲရန် (Owner)"),
+        BotCommand(command="update", description="yt-dlp Update တင်ရန် (Owner)"),
+        BotCommand(command="broadcast", description="User အားလုံးဆီ စာပို့ရန် (Owner)"),
+        BotCommand(command="autogroup", description="Group Auto-DL ဖွင့်/ပိတ်ရန်"),
+    ]
+    try:
+        await bot.set_my_commands(default_cmds, scope=BotCommandScopeDefault())
+        for owner_id in OWNER_IDS:
+            try:
+                await bot.set_my_commands(owner_cmds, scope=BotCommandScopeChat(chat_id=owner_id))
+            except Exception:
+                pass
+        print("✅ Bot Menu Commands (start, search, help, myid) ချိတ်ဆက်ပြီးပါပြီ")
+    except Exception as e:
+        print(f"[set_my_commands Error]: {e}")
 
 
 async def handle_root(request: web.Request) -> web.Response:
