@@ -2116,11 +2116,10 @@ def _run_ytdlp_download_sync(
     if is_yt:
         yt_proxy, yt_proxy_label = get_youtube_proxy(auto_start=True)
         cookie_lines, _ = load_cookie_lines()
-        # Deno လုံးဝမလိုတဲ့ android_vr ကို အရင်စမ်းမယ် (RAM ~200MB သက်သာ) -> မရမှ web+cookies (Deno 192MB)
         strategies.append(("yt:android_vr", False, ["android_vr"], yt_proxy))
-     if cookie_lines:
-         strategies.append(("yt:tv+cookies", True, ["tv"], yt_proxy))
-         strategies.append(("yt:web+cookies", True, ["web"], yt_proxy))
+        if cookie_lines:
+            strategies.append(("yt:tv+cookies", True, ["tv"], yt_proxy))
+            strategies.append(("yt:web+cookies", True, ["web"], yt_proxy))
     else:
         strategies.append(("direct", False, None, None))
 
