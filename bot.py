@@ -15,7 +15,7 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 import uuid
 
 import aiohttp
@@ -36,7 +36,7 @@ from aiogram.types import (
 import requests
 import yt_dlp
 
-# Render 512MB RAM အတွက် JS Runtime Memory ကန့်သတ်ချက်များ
+# JS Runtime Memory ကန့်သတ်ချက်များ
 os.environ.setdefault("NODE_OPTIONS", "--max-old-space-size=96")
 os.environ.setdefault("DENO_V8_FLAGS", "--max-old-space-size=192")
 
@@ -57,7 +57,7 @@ try:
 except ImportError:
     HAS_FIREBASE = False
 
-# ================= Setting များ (Render / Oracle Environment မှ ဖတ်မည်) =================
+# ================= Setting များ (.env / Environment မှ ဖတ်မည်) =================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 if not BOT_TOKEN:
     raise RuntimeError("❌ BOT_TOKEN Environment Variable မထည့်ရသေးပါ!")
@@ -69,7 +69,7 @@ RAW_WATCH_IDS = os.getenv("WATCH_IDS", "").strip()
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
 PROXY_URL = os.getenv("PROXY_URL", "").strip()
 
-# Worker Queue Setting (Render Free=1, Oracle Cloud=6 စသည်ဖြင့် Environment မှာ ပြောင်းနိုင်)
+# Worker Queue Setting (Render Free=1, VPS=3 စသည်ဖြင့် Environment မှာ ပြောင်းနိုင်)
 MAX_WORKERS = max(1, int(os.getenv("MAX_WORKERS", "1")))
 MAX_QUEUE_SIZE = max(3, int(os.getenv("MAX_QUEUE_SIZE", "8")))
 
@@ -77,7 +77,7 @@ MAX_QUEUE_SIZE = max(3, int(os.getenv("MAX_QUEUE_SIZE", "8")))
 RAW_API_ID = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
 API_ID = int(RAW_API_ID) if RAW_API_ID.isdigit() else 0
-# =======================================================================================
+# ==============================================================================
 
 try:
     CHANNEL_ID = int(RAW_CHANNEL_ID)
@@ -94,6 +94,7 @@ dp = Dispatcher()
 
 DOWNLOAD_DIR = "downloads"
 USERS_FILE = "verified_users.json"
+COOKIES_LOCAL_FILE = "cookies.txt"
 WARP_DIR = "/tmp/warp" if os.name != "nt" else "warp_data"
 TELETHON_SESSION_PATH = "/tmp/telethon_bot" if os.name != "nt" else "telethon_bot"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
@@ -107,11 +108,35 @@ BROWSER_HEADERS = {
 }
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 DIRECT_CDN_MAX_BYTES = int(19.5 * 1024 * 1024)  # Telegram URL fetch limit = 20MB
+TRACKING_QUERY_PARAMS = {
+    "si",
+    "feature",
+    "pp",
+    "fbclid",
+    "igshid",
+    "igsh",
+    "is_from_webapp",
+    "sender_device",
+    "sender_web_id",
+    "_r",
+    "_t",
+    "u_code",
+    "checksum",
+    "sec_uid",
+    "share_app_id",
+    "share_link_id",
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+}
 
 # Locks & Async Queues
 users_lock = threading.Lock()
 db_init_lock = threading.Lock()
 warp_lock = threading.Lock()
+cache_lock = threading.Lock()
 
 main_loop: asyncio.AbstractEventLoop | None = None
 download_queue: asyncio.Queue | None = None
@@ -120,14 +145,18 @@ extract_semaphore: asyncio.Semaphore | None = None
 telethon_upload_lock: asyncio.Lock | None = None
 webhook_lock: asyncio.Lock | None = None
 broadcast_lock: asyncio.Lock | None = None
+update_lock: asyncio.Lock | None = None
 
 BOT_USERNAME = ""
 user_links: dict[str, str] = {}
+user_link_titles: dict[str, str] = {}
+media_cache: dict[str, dict] = {}
 pending_broadcasts: dict[str, dict] = {}
 active_user_jobs: set[int] = set()
 queued_job_ids: list[str] = []
 active_workers_count = 0
 direct_cdn_hits = 0
+cache_hits = 0
 broadcast_running = False
 
 warp_proc = None
@@ -138,7 +167,7 @@ warp_status_msg = "⏳ Starting..."
 telethon_status_msg = (
     "💤 Standby (50MB+ မှသာ ဖွင့်မည်)" if (API_ID and API_HASH and HAS_TELETHON) else "❌ API_ID/API_HASH မထည့်ရသေးပါ"
 )
-webhook_status_msg = "⏳ Starting..."
+webhook_status_msg = "⏳ Starting..." if RENDER_URL else "💻 Local Async Polling"
 
 firestore_db = None
 db_status_msg = "⚠️ Local JSON (firebase.json မထည့်ရသေးပါ)"
@@ -163,7 +192,7 @@ def free_memory():
 
 
 def get_yt_js_runtimes() -> dict:
-    """QuickJS ရှိရင် QuickJS တစ်ခုတည်းပဲ ပေးမည် (Node/V8 RAM 250MB+ မစားအောင်)"""
+    """QuickJS -> Node -> Deno အစဉ်အတိုင်း ရှိတဲ့တစ်ခုတည်းကိုသာ ပေးမည်"""
     qjs = shutil.which("qjs") or shutil.which("quickjs")
     if qjs:
         return {"quickjs": {"path": qjs}}
@@ -201,8 +230,41 @@ def format_quality_tag(mode: str, quality: str) -> str:
     return f"{quality}p"
 
 
+def format_duration_str(seconds) -> str:
+    try:
+        sec = int(float(seconds or 0))
+    except Exception:
+        return ""
+    if sec <= 0:
+        return ""
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+
 def bot_signature() -> str:
     return f"\n\n📥 Downloaded via @{BOT_USERNAME}" if BOT_USERNAME else ""
+
+
+def store_user_link(url: str, title: str | None = None) -> str:
+    if len(user_links) >= 1000:
+        oldest_key = next(iter(user_links))
+        user_links.pop(oldest_key, None)
+        user_link_titles.pop(oldest_key, None)
+    link_id = uuid.uuid4().hex[:8]
+    user_links[link_id] = url
+    if title:
+        user_link_titles[link_id] = title
+    return link_id
+
+
+def extract_first_url(text: str) -> str | None:
+    if not text:
+        return None
+    m = re.search(r"https?://[^\s<>\"']+", text)
+    if not m:
+        return None
+    return m.group(0).rstrip(".,);!?'\"")
 
 
 async def safe_edit_text(
@@ -343,7 +405,7 @@ def save_local_users():
 
 
 def load_firebase_cred_dict() -> tuple[dict | None, str]:
-    for path in ("/etc/secrets/firebase.json", "firebase.json"):
+    for path in ("firebase.json", "/etc/secrets/firebase.json"):
         if os.path.exists(path) and os.path.getsize(path) > 0:
             with open(path, "r", encoding="utf-8") as f:
                 return json.load(f), path
@@ -525,6 +587,189 @@ def record_download_stat(user_id: int):
 load_local_users()
 
 
+# ================= Telegram file_id Caching (1-Second Instant Resend) =================
+def normalize_url_for_cache(url: str) -> str:
+    try:
+        p = urlparse(url.strip())
+        scheme = (p.scheme or "https").lower()
+        netloc = (p.netloc or "").lower()
+        path = p.path.rstrip("/")
+        filtered_q = [
+            (k, v)
+            for k, v in parse_qsl(p.query, keep_blank_values=False)
+            if k.lower() not in TRACKING_QUERY_PARAMS
+        ]
+        filtered_q.sort()
+        return urlunparse((scheme, netloc, path, "", urlencode(filtered_q), ""))
+    except Exception:
+        return url.strip()
+
+
+def make_cache_key(url: str, mode: str, quality: str) -> str:
+    clean_mode = re.sub(r"[^a-z0-9]", "", mode.lower()) or "media"
+    clean_q = re.sub(r"[^a-z0-9]", "", quality.lower()) or "best"
+    if is_youtube_url(url):
+        yt_id = extract_youtube_id(url)
+        if yt_id:
+            return f"yt_{yt_id}_{clean_mode}_{clean_q}"
+    norm = normalize_url_for_cache(url)
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
+    return f"u_{digest}_{clean_mode}_{clean_q}"
+
+
+def _fetch_cache_firestore_sync(cache_key: str) -> dict | None:
+    if firestore_db is None:
+        return None
+    try:
+        doc = firestore_db.collection("media_cache").document(cache_key).get()
+        if doc.exists:
+            data = doc.to_dict() or {}
+            if data.get("file_id") and data.get("media_type"):
+                return data
+    except Exception as e:
+        print(f"[Cache Firestore Read Error]: {e}")
+    return None
+
+
+def _save_cache_firestore_sync(cache_key: str, entry: dict):
+    if firestore_db is None:
+        return
+    try:
+        payload = dict(entry)
+        payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+        firestore_db.collection("media_cache").document(cache_key).set(payload, merge=True)
+    except Exception as e:
+        print(f"[Cache Firestore Write Error]: {e}")
+
+
+def _delete_cache_firestore_sync(cache_key: str):
+    if firestore_db is None:
+        return
+    try:
+        firestore_db.collection("media_cache").document(cache_key).delete()
+    except Exception:
+        pass
+
+
+def _increment_cache_hit_firestore_sync(cache_key: str):
+    if firestore_db is None:
+        return
+    try:
+        firestore_db.collection("media_cache").document(cache_key).set(
+            {"hits": firestore.Increment(1), "last_hit_at": datetime.now(timezone.utc).isoformat()},
+            merge=True,
+        )
+    except Exception:
+        pass
+
+
+def save_media_cache(
+    url: str,
+    mode: str,
+    quality: str,
+    file_id: str | None,
+    media_type: str,
+    title: str,
+    size_mb: float = 0.0,
+):
+    if not file_id:
+        return
+    cache_key = make_cache_key(url, mode, quality)
+    entry = {
+        "file_id": file_id,
+        "media_type": media_type,
+        "title": (title or "Media")[:100],
+        "mode": mode,
+        "quality": quality,
+        "size_mb": round(float(size_mb or 0.0), 2),
+    }
+    with cache_lock:
+        if len(media_cache) >= 1000:
+            media_cache.pop(next(iter(media_cache)), None)
+        media_cache[cache_key] = entry
+    if firestore_db is not None:
+        asyncio.create_task(asyncio.to_thread(_save_cache_firestore_sync, cache_key, entry))
+
+
+def save_sent_message_cache(url: str, mode: str, quality: str, sent_msg: Message | None, title: str, size_mb: float = 0.0):
+    if not sent_msg:
+        return
+    file_id = None
+    media_type = None
+    if sent_msg.audio:
+        file_id = sent_msg.audio.file_id
+        media_type = "audio"
+    elif sent_msg.video:
+        file_id = sent_msg.video.file_id
+        media_type = "video"
+    elif sent_msg.document:
+        file_id = sent_msg.document.file_id
+        media_type = "document"
+    if file_id and media_type:
+        save_media_cache(url, mode, quality, file_id, media_type, title, size_mb=size_mb)
+
+
+async def try_send_cached_media(
+    chat_id: int,
+    user_id: int,
+    msg_id: int,
+    url: str,
+    mode: str,
+    quality: str,
+) -> bool:
+    global cache_hits
+
+    cache_key = make_cache_key(url, mode, quality)
+    with cache_lock:
+        entry = media_cache.get(cache_key)
+
+    if not entry and firestore_db is not None:
+        entry = await asyncio.to_thread(_fetch_cache_firestore_sync, cache_key)
+        if entry:
+            with cache_lock:
+                if len(media_cache) >= 1000:
+                    media_cache.pop(next(iter(media_cache)), None)
+                media_cache[cache_key] = entry
+
+    if not entry or not entry.get("file_id"):
+        return False
+
+    file_id = entry["file_id"]
+    media_type = entry.get("media_type", "audio" if mode == "mp3" else "video")
+    title = (entry.get("title") or "Media")[:100]
+    q_tag = format_quality_tag(mode, quality)
+    caption = (
+        f"🎵 {title} ({q_tag}){bot_signature()}"
+        if mode == "mp3"
+        else f"🎬 {title} ({q_tag}){bot_signature()}"
+    )
+
+    try:
+        if media_type == "audio":
+            await bot.send_audio(chat_id, audio=file_id, caption=caption)
+        elif media_type == "video":
+            await bot.send_video(chat_id, video=file_id, caption=caption, supports_streaming=True)
+        else:
+            await bot.send_document(chat_id, document=file_id, caption=caption)
+
+        cache_hits += 1
+        record_download_stat(user_id)
+        if firestore_db is not None:
+            asyncio.create_task(asyncio.to_thread(_increment_cache_hit_firestore_sync, cache_key))
+        try:
+            await bot.delete_message(chat_id, msg_id)
+        except Exception:
+            pass
+        return True
+    except Exception as e:
+        print(f"[Cache Send Fallback key={cache_key}]: {e}")
+        with cache_lock:
+            media_cache.pop(cache_key, None)
+        if firestore_db is not None:
+            asyncio.create_task(asyncio.to_thread(_delete_cache_firestore_sync, cache_key))
+        return False
+
+
 # ================= Telethon (Lazy Import On-Demand 2GB Upload) =================
 async def upload_via_telethon(
     chat_id: int,
@@ -534,7 +779,7 @@ async def upload_via_telethon(
     mode: str,
     caption: str,
     info: dict | None,
-):
+) -> tuple[str | None, str]:
     global telethon_status_msg
 
     if not HAS_TELETHON or not API_ID or not API_HASH:
@@ -556,6 +801,7 @@ async def upload_via_telethon(
     async with telethon_upload_lock:
         from telethon import TelegramClient
         from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo, InputPeerUser
+        from telethon.utils import pack_bot_file_id
 
         telethon_status_msg = "📤 Uploading (2GB Mode)..."
         client = TelegramClient(
@@ -565,6 +811,8 @@ async def upload_via_telethon(
             receive_updates=False,
             flood_sleep_threshold=60,
         )
+        packed_file_id = None
+        media_type = "audio" if mode == "mp3" else "video"
         try:
             await client.connect()
             if not await client.is_user_authorized():
@@ -602,7 +850,7 @@ async def upload_via_telethon(
                         )
                     )
 
-            await client.send_file(
+            sent_telethon_msg = await client.send_file(
                 entity,
                 file_path,
                 caption=caption,
@@ -611,7 +859,14 @@ async def upload_via_telethon(
                 part_size_kb=512,
                 progress_callback=progress_cb,
             )
+            try:
+                if sent_telethon_msg and getattr(sent_telethon_msg, "media", None):
+                    packed_file_id = pack_bot_file_id(sent_telethon_msg.media)
+            except Exception as e:
+                print(f"[Telethon pack_bot_file_id skip]: {e}")
+
             telethon_status_msg = "💤 Standby (50MB+ မှသာ ဖွင့်မည်)"
+            return packed_file_id, media_type
         except Exception as e:
             telethon_status_msg = f"❌ Error: {str(e)[:50]}"
             raise
@@ -839,11 +1094,22 @@ class YtdlpLogger:
             self.errors.append(text)
 
 
+def parse_valid_cookie_lines(raw_content: str) -> list[str]:
+    if not raw_content or not raw_content.strip():
+        return []
+    return [
+        line.strip()
+        for line in raw_content.splitlines()
+        if line.strip() and (line.startswith("#HttpOnly_") or not line.startswith("#")) and "\t" in line
+    ]
+
+
 def load_cookie_lines() -> tuple[list[str], str]:
     raw_content = ""
     source = "None"
 
-    for path in ("/etc/secrets/cookies.txt", "cookies.txt"):
+    # Local cookies.txt ကို ဦးစားပေးဖတ်မည် (/setcookies နဲ့ ချက်ချင်းလဲလို့ရအောင်)
+    for path in (COOKIES_LOCAL_FILE, "/etc/secrets/cookies.txt"):
         if os.path.exists(path) and os.path.getsize(path) > 0:
             with open(path, "r", encoding="utf-8", errors="ignore") as f:
                 raw_content = f.read()
@@ -866,11 +1132,7 @@ def load_cookie_lines() -> tuple[list[str], str]:
     if not raw_content.strip():
         return [], "None"
 
-    valid_lines = [
-        line.strip()
-        for line in raw_content.splitlines()
-        if line.strip() and (line.startswith("#HttpOnly_") or not line.startswith("#")) and "\t" in line
-    ]
+    valid_lines = parse_valid_cookie_lines(raw_content)
     if not valid_lines:
         return [], f"{source} (Format ပျက်နေသည်)"
 
@@ -885,6 +1147,111 @@ def write_temp_cookie_file(dest_path: str, valid_lines: list[str]) -> str | None
         for line in valid_lines:
             out.write(line + "\n")
     return dest_path
+
+
+# ================= YouTube Song / Video Search =================
+def _search_youtube_sync(query: str, max_results: int = 5) -> list[dict]:
+    yt_proxy, _ = get_youtube_proxy(auto_start=True)
+    attempts = [yt_proxy, None] if yt_proxy else [None]
+
+    for proxy in attempts:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "extract_flat": "in_playlist",
+            "noplaylist": True,
+            "socket_timeout": 12,
+        }
+        if proxy:
+            opts["proxy"] = proxy
+        else:
+            opts["source_address"] = "0.0.0.0"
+
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f"ytsearch{max_results}:{query}", download=False)
+                entries = (info or {}).get("entries") or []
+                results = []
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    vid_id = entry.get("id")
+                    entry_url = entry.get("url") or ""
+                    if vid_id and len(str(vid_id)) == 11:
+                        url = f"https://www.youtube.com/watch?v={vid_id}"
+                    elif entry_url.startswith(("http://", "https://")):
+                        url = entry_url
+                    else:
+                        continue
+                    title = (entry.get("title") or "Untitled").strip()
+                    channel = (entry.get("channel") or entry.get("uploader") or "").strip()
+                    dur_str = format_duration_str(entry.get("duration"))
+                    results.append(
+                        {
+                            "url": url,
+                            "title": title,
+                            "channel": channel,
+                            "duration": dur_str,
+                        }
+                    )
+                if results:
+                    return results
+        except Exception as e:
+            print(f"[YouTube Search Error proxy={bool(proxy)}]: {e}")
+        finally:
+            free_memory()
+    return []
+
+
+async def handle_youtube_search(message: Message, query: str):
+    clean_query = query.strip()
+    if len(clean_query) < 2:
+        await message.reply("⚠️ ရှာချင်တဲ့ သီချင်းနာမည် (သို့) Video Link ကို အနည်းဆုံး စာလုံး ၂ လုံး ရိုက်ပို့ပေးပါ။")
+        return
+    if len(clean_query) > 150:
+        await message.reply("⚠️ ရှာဖွေမည့် စာသား ရှည်လွန်းနေပါတယ်။ သီချင်းနာမည် တိုတိုလေး ရိုက်ပို့ပေးပါ။")
+        return
+
+    status_msg = await message.reply(
+        f"🔍 <b>{html.escape(clean_query)}</b> ကို YouTube မှာ ရှာနေပါတယ်...",
+        parse_mode=ParseMode.HTML,
+    )
+
+    async with extract_semaphore:
+        results = await asyncio.to_thread(_search_youtube_sync, clean_query, 5)
+
+    if not results:
+        await safe_edit_text(
+            "❌ ရှာမတွေ့ပါ။ သီချင်းနာမည် စာလုံးပေါင်း ပြန်စစ်ကြည့်ပါ (သို့) YouTube Link တိုက်ရိုက်ပို့ပေးပါ။",
+            message.chat.id,
+            status_msg.message_id,
+        )
+        return
+
+    lines = [f"🔎 <b>YouTube ရှာဖွေမှု ရလဒ်များ:</b> {html.escape(clean_query)}\n"]
+    buttons = []
+
+    for idx, item in enumerate(results, start=1):
+        link_id = store_user_link(item["url"], title=item["title"])
+        dur_part = f" [{item['duration']}]" if item["duration"] else ""
+        ch_part = f" • {html.escape(item['channel'][:28])}" if item["channel"] else ""
+        lines.append(f"<b>{idx}.</b> {html.escape(item['title'][:75])}{dur_part}{ch_part}")
+
+        btn_title = item["title"][:36] + ("…" if len(item["title"]) > 36 else "")
+        btn_text = f"{idx}. {btn_title}{dur_part}"
+        buttons.append([InlineKeyboardButton(text=btn_text, callback_data=f"pick|{link_id}")])
+
+    buttons.append([InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg")])
+    lines.append("\n👇 ဒေါင်းချင်တဲ့ သီချင်း / ဗီဒီယိုကို နှိပ်ရွေးပါ:")
+
+    await safe_edit_text(
+        "\n".join(lines),
+        message.chat.id,
+        status_msg.message_id,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode=ParseMode.HTML,
+    )
 
 
 # ================= Force Sub & Keyboards =================
@@ -928,7 +1295,7 @@ async def send_force_sub_prompt(chat_id: int):
 def build_share_markup() -> InlineKeyboardMarkup | None:
     if not BOT_USERNAME:
         return None
-    share_text = quote("TikTok, YouTube, FB, IG, Pinterest ဗီဒီယိုနဲ့ MP3 တွေကို 2GB အထိ Free ဒေါင်းလို့ရတဲ့ Bot လေး 🔥")
+    share_text = quote("TikTok, YouTube, FB, IG, Pinterest ဗီဒီယိုနဲ့ သီချင်းတွေကို 2GB အထိ Free ဒေါင်းလို့ရတဲ့ Bot လေး 🔥")
     share_url = f"https://t.me/share/url?url=https://t.me/{BOT_USERNAME}&text={share_text}"
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -1108,13 +1475,14 @@ async def try_direct_cdn_send(
             caption = f"🎵 {title} (TikTok Audio){bot_signature()}"
             try:
                 await safe_edit_text("⚡ Direct CDN နဲ့ အမြန်ပို့နေပါတယ်...", chat_id, msg_id)
-                await bot.send_audio(
+                sent_msg = await bot.send_audio(
                     chat_id,
                     audio=music_url,
                     title=title[:64],
                     performer=author,
                     caption=caption,
                 )
+                save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=(size_b or 0) / (1024 * 1024))
                 direct_cdn_hits += 1
                 record_download_stat(user_id)
                 try:
@@ -1146,12 +1514,13 @@ async def try_direct_cdn_send(
                 caption = f"🎬 {title} ({q_tag}){bot_signature()}"
                 try:
                     await safe_edit_text("⚡ Direct CDN နဲ့ အမြန်ပို့နေပါတယ်...", chat_id, msg_id)
-                    await bot.send_video(
+                    sent_msg = await bot.send_video(
                         chat_id,
                         video=vid_url,
                         caption=caption,
                         supports_streaming=True,
                     )
+                    save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=(size_b or 0) / (1024 * 1024))
                     direct_cdn_hits += 1
                     record_download_stat(user_id)
                     try:
@@ -1184,12 +1553,13 @@ async def try_direct_cdn_send(
         caption = f"🎬 {title} ({quality}p){bot_signature()}"
         try:
             await safe_edit_text("⚡ Direct CDN နဲ့ အမြန်ပို့နေပါတယ်...", chat_id, msg_id)
-            await bot.send_video(
+            sent_msg = await bot.send_video(
                 chat_id,
                 video=direct_url,
                 caption=caption,
                 supports_streaming=True,
             )
+            save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=(size_b or 0) / (1024 * 1024))
             direct_cdn_hits += 1
             record_download_stat(user_id)
             try:
@@ -1202,6 +1572,179 @@ async def try_direct_cdn_send(
             return False
 
     return False
+
+
+# ================= Owner Remote Management (/setcookies & /update) =================
+async def _apply_cookies_from_document(message: Message, doc):
+    if not doc:
+        await message.reply("❌ Document ဖိုင် မတွေ့ပါ။ `cookies.txt` ဖိုင်ကို ပို့ပြီး `/setcookies` လို့ Reply ပြန်ပါ။")
+        return
+
+    file_size = doc.file_size or 0
+    if file_size <= 0 or file_size > 5 * 1024 * 1024:
+        await message.reply("❌ ဖိုင်ဆိုဒ် မမှန်ပါ (5MB အောက် `.txt` ဖိုင်ပဲ လက်ခံပါတယ်)။")
+        return
+
+    status_msg = await message.reply("🍪 Cookies ဖိုင်အသစ်ကို စစ်ဆေးနေပါတယ်...")
+    tmp_path = os.path.join(DOWNLOAD_DIR, f"upload_cookies_{uuid.uuid4().hex[:6]}.txt")
+    try:
+        await bot.download(doc, destination=tmp_path)
+        with open(tmp_path, "r", encoding="utf-8", errors="ignore") as f:
+            raw_text = f.read()
+
+        valid_lines = parse_valid_cookie_lines(raw_text)
+        if not valid_lines:
+            await safe_edit_text(
+                "❌ Netscape Cookie Format မမှန်ပါ (Valid cookie line တစ်ကြောင်းမှ မတွေ့ပါ)။\n"
+                "မူလ `cookies.txt` ကို မပြောင်းဘဲ ဒီအတိုင်း ထားပေးထားပါတယ်။",
+                message.chat.id,
+                status_msg.message_id,
+            )
+            return
+
+        staged_file = f"{COOKIES_LOCAL_FILE}.tmp"
+        with open(staged_file, "w", encoding="utf-8", newline="\n") as out:
+            out.write("# Netscape HTTP Cookie File\n")
+            for line in valid_lines:
+                out.write(line + "\n")
+        os.replace(staged_file, COOKIES_LOCAL_FILE)
+
+        await safe_edit_text(
+            f"✅ <b>Cookies အသစ် အစားထိုးပြီးပါပြီ!</b>\n\n"
+            f"• ဖိုင်: <code>{COOKIES_LOCAL_FILE}</code>\n"
+            f"• Valid Lines: <b>{len(valid_lines)}</b> ကြောင်း\n\n"
+            f"👉 ချက်ချင်း အသက်ဝင်သွားပြီမို့ <code>/ytcheck</code> နဲ့ စမ်းစစ်ကြည့်နိုင်ပါတယ်။",
+            message.chat.id,
+            status_msg.message_id,
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception as e:
+        await safe_edit_text(
+            f"❌ Cookies သိမ်းရာတွင် Error ဖြစ်သွားပါတယ်:\n<code>{html.escape(str(e)[:250])}</code>",
+            message.chat.id,
+            status_msg.message_id,
+            parse_mode=ParseMode.HTML,
+        )
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
+@dp.message(F.document, F.caption, F.caption.startswith("/setcookies"))
+async def handle_setcookies_caption(message: Message):
+    if not message.from_user or message.from_user.id not in OWNER_IDS:
+        return
+    await _apply_cookies_from_document(message, message.document)
+
+
+@dp.message(Command("setcookies"))
+async def handle_setcookies_cmd(message: Message):
+    if not message.from_user or message.from_user.id not in OWNER_IDS:
+        return
+
+    if message.reply_to_message and message.reply_to_message.document:
+        await _apply_cookies_from_document(message, message.reply_to_message.document)
+        return
+
+    await message.reply(
+        "🍪 <b>Telegram ကနေ Cookies အသစ်လဲနည်း</b>\n\n"
+        "<b>နည်းလမ်း ၁:</b> <code>cookies.txt</code> ဖိုင်ကို Bot ဆီ ပို့တဲ့အခါ Caption မှာ <code>/setcookies</code> လို့ ထည့်ပို့ပါ။\n\n"
+        "<b>နည်းလမ်း ၂:</b> <code>cookies.txt</code> ဖိုင်ကို အရင်ပို့ပြီး အဲ့ဒီဖိုင်ကို <b>Reply</b> ပြန်ကာ <code>/setcookies</code> လို့ ရေးပို့ပါ။",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+def _run_ytdlp_update_sync() -> tuple[bool, str, str]:
+    try:
+        res = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-U", "yt-dlp[default]"],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if res.returncode != 0:
+            err_tail = (res.stderr or res.stdout or "Unknown pip error").strip()[-400:]
+            return False, "", err_tail
+
+        ver_res = subprocess.run(
+            [sys.executable, "-c", "import yt_dlp; print(getattr(yt_dlp.version, '__version__', 'unknown'))"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        new_ver = (ver_res.stdout or "").strip() or "unknown"
+        return True, new_ver, ""
+    except Exception as e:
+        return False, "", str(e)[:300]
+
+
+@dp.message(Command("update"))
+async def handle_update_cmd(message: Message):
+    if not message.from_user or message.from_user.id not in OWNER_IDS:
+        return
+
+    parts = (message.text or "").split()
+    force_restart = len(parts) > 1 and parts[1].lower() in ("force", "restart", "-f")
+
+    if update_lock.locked():
+        await message.reply("⚠️ လက်ရှိ Update လုပ်နေဆဲဖြစ်ပါတယ်။ ခဏစောင့်ပါ။")
+        return
+
+    async with update_lock:
+        old_ver = getattr(yt_dlp.version, "__version__", "unknown")
+        status_msg = await message.reply(
+            f"🔄 <code>yt-dlp[default]</code> ဗားရှင်းအသစ် စစ်ဆေးပြီး Update တင်နေပါတယ်...\n"
+            f"• လက်ရှိဗားရှင်း: <code>{html.escape(old_ver)}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+
+        ok, new_ver, err_msg = await asyncio.to_thread(_run_ytdlp_update_sync)
+        if not ok:
+            await safe_edit_text(
+                f"❌ <b>yt-dlp Update မအောင်မြင်ပါ</b>\n\n<code>{html.escape(err_msg)}</code>",
+                message.chat.id,
+                status_msg.message_id,
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        if new_ver == old_ver and not force_restart:
+            await safe_edit_text(
+                f"✅ <code>yt-dlp</code> က နောက်ဆုံးဗားရှင်း (<code>{html.escape(new_ver)}</code>) ဖြစ်နေပြီးသားပါ!\n\n"
+                f"👉 Bot ကို Restart ချချင်ရင် <code>/update force</code> လို့ ပို့နိုင်ပါတယ်။",
+                message.chat.id,
+                status_msg.message_id,
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        await safe_edit_text(
+            f"✅ <b>yt-dlp Update ပြီးပါပြီ!</b>\n\n"
+            f"• အဟောင်း: <code>{html.escape(old_ver)}</code>\n"
+            f"• အသစ်: <code>{html.escape(new_ver)}</code>\n\n"
+            f"🔄 ဗားရှင်းအသစ် အသက်ဝင်အောင် Bot ကို Auto-Restart ချနေပါတယ် (၁၅ စက္ကန့်နေရင် <code>/stats</code> ပြန်စစ်ပါ)...",
+            message.chat.id,
+            status_msg.message_id,
+            parse_mode=ParseMode.HTML,
+        )
+
+        async def _graceful_restart():
+            await asyncio.sleep(1.5)
+            try:
+                if warp_proc and warp_proc.poll() is None:
+                    warp_proc.terminate()
+            except Exception:
+                pass
+            try:
+                await bot.session.close()
+            except Exception:
+                pass
+            os._exit(0)
+
+        asyncio.create_task(_graceful_restart())
 
 
 # ================= Broadcast System (Owner Only) =================
@@ -1390,6 +1933,28 @@ async def send_my_id(message: Message):
     )
 
 
+@dp.message(Command("search"))
+async def handle_search_cmd(message: Message):
+    if not message.from_user:
+        return
+    if not await is_user_allowed(message.from_user):
+        await send_force_sub_prompt(message.chat.id)
+        return
+
+    parts = (message.text or "").split(None, 1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.reply(
+            "🔎 <b>သီချင်းရှာနည်း</b>\n\n"
+            "<code>/search လေပြေလေညင်း Richal</code> လို့ ရိုက်ပို့နိုင်သလို <code>/search</code> မထည့်ဘဲ သီချင်းနာမည် တိုက်ရိုက်ရိုက်ပို့လည်း ရပါတယ်။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    query = parts[1].strip()
+    notify_if_watched(message.from_user, f"YouTube ရှာသည် (/search): {query[:120]}")
+    await handle_youtube_search(message, query)
+
+
 @dp.message(Command("stats"))
 async def send_stats(message: Message):
     if not message.from_user or message.from_user.id not in OWNER_IDS:
@@ -1412,10 +1977,14 @@ async def send_stats(message: Message):
         blocked_u = len(blocked_users)
         dl_count = total_downloads
 
+    with cache_lock:
+        ram_cache_count = len(media_cache)
+
     await message.reply(
-        f"📊 Bot Status (Async Pro Fast & Low-RAM)\n"
+        f"📊 Bot Status (VPS Pro • Search + Cache)\n"
         f"• Mode: {mode_str}\n"
         f"• Workers: {active_workers_count}/{MAX_WORKERS} busy | Queue: {q_size}/{MAX_QUEUE_SIZE}\n"
+        f"• Cache Hits (1s): {cache_hits} (RAM: {ram_cache_count})\n"
         f"• Direct CDN Hits (0MB): {direct_cdn_hits}\n"
         f"• Database: {db_status_msg}\n"
         f"• Users: {total_u} ဦး (Verified: {verified_u} | Blocked: {blocked_u})\n"
@@ -1427,7 +1996,8 @@ async def send_stats(message: Message):
         f"• Telethon (2GB): {telethon_status_msg}\n"
         f"• WARP: {warp_status_msg}\n"
         f"• Active YT Proxy: {proxy_status}\n"
-        f"• Cookies: {cookie_status}"
+        f"• Cookies: {cookie_status}\n"
+        f"• Owner Tools: /setcookies | /update | /ytcheck | /broadcast"
     )
 
 
@@ -1505,7 +2075,7 @@ async def yt_diagnostic(message: Message):
             f"🧪 YouTube Diagnostic\n"
             f"• yt-dlp: {ytdlp_ver}\n"
             f"• JS Runtime: {get_js_runtime_label()}\n"
-            f"• Webhook: {webhook_status_msg}\n"
+            f"• Mode: {webhook_status_msg}\n"
             f"• Database: {db_status_msg}\n"
             f"• Telethon (2GB): {telethon_status_msg}\n"
             f"• WARP: {warp_status_msg}\n"
@@ -1534,8 +2104,9 @@ async def send_welcome(message: Message):
 
     welcome_text = (
         "မင်္ဂလာပါ! 🎬🎵🖼 All-in-One Downloader Bot မှ ကြိုဆိုပါတယ်။\n\n"
-        "TikTok, Facebook, Instagram, Pinterest, X နဲ့ YouTube Link တွေကို ပို့လိုက်ပါ။\n"
-        "<b>Video (MP4)</b>, <b>Music (M4A/MP3)</b> နဲ့ <b>Photo / Slideshow / Thumbnail</b> တွေကို 2GB အထိ ကြိုက်ရာ ရွေးဒေါင်းနိုင်ပါတယ်။"
+        "• <b>Link ပို့ပြီးဒေါင်းရန်:</b> TikTok, Facebook, Instagram, Pinterest, X နဲ့ YouTube Link တွေကို ပို့လိုက်ပါ။\n"
+        "• <b>သီချင်းနာမည်ရိုက်ရှာရန်:</b> Link မရှိလည်း သီချင်းနာမည် (ဥပမာ— <code>လေပြေလေညင်း Richal</code>) ရိုက်ပို့လိုက်ရုံနဲ့ YouTube ကနေ ရှာပြီး တန်းဒေါင်းနိုင်ပါတယ်။\n\n"
+        "<b>Video (MP4)</b>, <b>Music (M4A/MP3)</b> နဲ့ <b>Photo / Slideshow / Thumbnail</b> တွေကို 2GB အထိ Free ဒေါင်းနိုင်ပါတယ်။"
     )
     await message.reply(
         welcome_text,
@@ -1545,18 +2116,22 @@ async def send_welcome(message: Message):
 
 
 @dp.message(F.text)
-async def handle_link(message: Message):
+async def handle_link_or_search(message: Message):
     if not message.from_user:
         return
-    url = (message.text or "").strip()
-    notify_if_watched(message.from_user, f"စာ/Link ပို့သည်: {url[:200]}")
+    text = (message.text or "").strip()
+    if not text or text.startswith("/"):
+        return
+
+    notify_if_watched(message.from_user, f"စာ/Link ပို့သည်: {text[:200]}")
 
     if not await is_user_allowed(message.from_user):
         await send_force_sub_prompt(message.chat.id)
         return
 
-    if not url.startswith(("http://", "https://")):
-        await message.reply("⚠️ မှန်ကန်တဲ့ Video သို့မဟုတ် Photo Link (https://...) ပို့ပေးပါ။")
+    url = extract_first_url(text)
+    if not url:
+        await handle_youtube_search(message, text)
         return
 
     if is_direct_image_url(url):
@@ -1566,12 +2141,7 @@ async def handle_link(message: Message):
         )
         return
 
-    if len(user_links) >= 500:
-        user_links.pop(next(iter(user_links)))
-
-    link_id = uuid.uuid4().hex[:8]
-    user_links[link_id] = url
-
+    link_id = store_user_link(url)
     await message.reply(
         "📥 ဘယ် Format နဲ့ ဒေါင်းချင်ပါသလဲ?",
         reply_markup=build_main_menu(link_id),
@@ -1588,13 +2158,21 @@ async def handle_callbacks(call: CallbackQuery):
     msg_id = call.message.message_id
     data = call.data or ""
 
+    if data == "close_msg":
+        await call.answer()
+        try:
+            await bot.delete_message(chat_id, msg_id)
+        except Exception:
+            pass
+        return
+
     if data == "check_sub":
         notify_if_watched(call.from_user, "Channel Join ပြီးကြောင်း ခလုတ်နှိပ်သည်")
         if await is_user_allowed(call.from_user):
             await call.answer("✅ အတည်ပြုပြီးပါပြီ!")
             await safe_edit_text(
                 "✅ အကောင့်ကို မှတ်ထားပြီးပါပြီ! နောက်တစ်ခါ ထပ် Join စရာမလိုတော့ပါဘူး။\n\n"
-                "အခု Video သို့မဟုတ် Photo Link တစ်ခုခု ပို့ပြီး စတင်ဒေါင်းနိုင်ပါပြီ။",
+                "အခု Video/Photo Link ပို့နိုင်သလို သီချင်းနာမည် ရိုက်ရှာပြီးလည်း စတင်ဒေါင်းနိုင်ပါပြီ။",
                 chat_id,
                 msg_id,
             )
@@ -1603,6 +2181,26 @@ async def handle_callbacks(call: CallbackQuery):
         return
 
     parts = data.split("|")
+
+    # Search Result Selection
+    if parts[0] == "pick" and len(parts) == 2:
+        link_id = parts[1]
+        if link_id not in user_links:
+            await call.answer("⚠️ ရှာဖွေမှု သက်တမ်းကုန်သွားပါပြီ။ ပြန်ရှာပေးပါ။", show_alert=True)
+            await safe_edit_text("⚠️ ရှာဖွေမှု သက်တမ်းကုန်သွားပါပြီ။ သီချင်းနာမည် ပြန်ရိုက်ရှာပေးပါ။", chat_id, msg_id)
+            return
+
+        await call.answer()
+        picked_title = user_link_titles.get(link_id, "")
+        header = f"🎬 <b>{html.escape(picked_title[:90])}</b>\n\n" if picked_title else ""
+        await safe_edit_text(
+            f"{header}📥 ဘယ် Format နဲ့ ဒေါင်းချင်ပါသလဲ?",
+            chat_id,
+            msg_id,
+            reply_markup=build_main_menu(link_id),
+            parse_mode=ParseMode.HTML,
+        )
+        return
 
     # Broadcast Confirm / Cancel
     if parts[0] == "bc" and len(parts) == 3:
@@ -1636,10 +2234,12 @@ async def handle_callbacks(call: CallbackQuery):
             return
 
         await call.answer()
+        picked_title = user_link_titles.get(link_id, "")
+        header = f"🎬 <b>{html.escape(picked_title[:90])}</b>\n\n" if picked_title else ""
         if action == "video":
             limit_note = "2GB အထိ ရပါတယ်" if (API_ID and API_HASH) else "Limit: 50MB"
             await safe_edit_text(
-                f"🎬 <b>Video Quality</b> ရွေးချယ်ပါ ({limit_note}):",
+                f"{header}🎬 <b>Video Quality</b> ရွေးချယ်ပါ ({limit_note}):",
                 chat_id,
                 msg_id,
                 reply_markup=build_video_quality_menu(link_id),
@@ -1647,7 +2247,7 @@ async def handle_callbacks(call: CallbackQuery):
             )
         elif action == "mp3":
             await safe_edit_text(
-                "🎵 <b>Music Quality</b> ရွေးချယ်ပါ (⚡ <b>M4A</b> က အမြန်ဆုံးဖြစ်ပြီး ဖုန်းတိုင်းမှာ ဖွင့်လို့ရပါတယ်):",
+                f"{header}🎵 <b>Music Quality</b> ရွေးချယ်ပါ (⚡ <b>M4A</b> က အမြန်ဆုံးဖြစ်ပြီး ဖုန်းတိုင်းမှာ ဖွင့်လို့ရပါတယ်):",
                 chat_id,
                 msg_id,
                 reply_markup=build_audio_quality_menu(link_id),
@@ -1655,10 +2255,11 @@ async def handle_callbacks(call: CallbackQuery):
             )
         elif action == "back":
             await safe_edit_text(
-                "📥 ဘယ် Format နဲ့ ဒေါင်းချင်ပါသလဲ?",
+                f"{header}📥 ဘယ် Format နဲ့ ဒေါင်းချင်ပါသလဲ?",
                 chat_id,
                 msg_id,
                 reply_markup=build_main_menu(link_id),
+                parse_mode=ParseMode.HTML,
             )
         return
 
@@ -1710,10 +2311,17 @@ async def process_media_request(
 ):
     handed_to_worker = False
     try:
+        # 1) Telegram file_id Cache ရှိပြီးသားဆို ၁ စက္ကန့်အတွင်း တန်းပို့မည်
+        sent_from_cache = await try_send_cached_media(chat_id, user_id, msg_id, url, mode, quality)
+        if sent_from_cache:
+            return
+
+        # 2) Direct CDN Fast-Path (TikTok / Direct MP4)
         sent_directly = await try_direct_cdn_send(chat_id, user_id, msg_id, url, mode, quality)
         if sent_directly:
             return
 
+        # 3) Worker Queue (yt-dlp + FFmpeg + Telethon 2GB)
         if download_queue.full():
             await safe_edit_text(
                 "⚠️ လက်ရှိ အသုံးပြုသူ များနေပါတယ် (Queue ပြည့်နေပါပြီ)။ ၁ မိနစ်နေမှ ပြန်စမ်းပေးပါ။",
@@ -2100,7 +2708,6 @@ def build_ydl_opts(
 
     if mode == "mp3":
         if quality == "m4a" or not has_ffmpeg:
-            # audio-only မတွေ့ရင်တောင် 720p/1080p ဗီဒီယိုကြီး မဆွဲဘဲ 360p အသေးပဲယူပြီး အသံသီးသန့် ခွဲထုတ်မယ်
             opts["format"] = "bestaudio[ext=m4a]/bestaudio/best[height<=360]/best"
             if has_ffmpeg:
                 opts["postprocessors"] = [
@@ -2119,7 +2726,6 @@ def build_ydl_opts(
                     "preferredquality": quality,
                 }
             ]
-            # -compression_level 7 က 0.1 CPU မှာ MP3 Encode နှုန်းကို ပိုမြန်စေတယ်
             opts["postprocessor_args"] = {"extractaudio": ["-threads", "1", "-compression_level", "7"]}
     else:
         if has_ffmpeg:
@@ -2167,7 +2773,6 @@ def _run_ytdlp_download_sync(
     if is_yt:
         yt_proxy, yt_proxy_label = get_youtube_proxy(auto_start=True)
         cookie_lines, _ = load_cookie_lines()
-        # Cookies ရှိရင် Bot စစ်မမိတဲ့ tv+cookies ကို အရင်သုံးမယ် (Fail စောင့်ချိန် မကုန်တော့ပါ)
         if cookie_lines:
             strategies.append(("yt:tv+cookies", True, ["tv"], yt_proxy))
         strategies.append(("yt:android_vr", False, ["android_vr"], yt_proxy))
@@ -2350,7 +2955,11 @@ async def download_worker(worker_id: int):
                         chat_id,
                         msg_id,
                     )
-                    await upload_via_telethon(chat_id, username, msg_id, file_path, mode, caption, info)
+                    packed_id, media_type = await upload_via_telethon(
+                        chat_id, username, msg_id, file_path, mode, caption, info
+                    )
+                    if packed_id:
+                        save_media_cache(url, mode, quality, packed_id, media_type, title, size_mb=file_size_mb)
                 else:
                     await safe_edit_text(
                         f"⚠️ ဖိုင်ဆိုဒ်က {file_size_mb:.1f} MB ရှိနေလို့ ပုံမှန် Bot API (50MB Limit) နဲ့ ပို့မရပါ။\n\n"
@@ -2364,7 +2973,7 @@ async def download_worker(worker_id: int):
                 await safe_edit_text(f"📤 ဖိုင်ပို့နေပါတယ် ({file_size_mb:.1f} MB)...", chat_id, msg_id)
                 inp = FSInputFile(file_path)
                 if mode == "mp3":
-                    await bot.send_audio(
+                    sent_msg = await bot.send_audio(
                         chat_id,
                         audio=inp,
                         duration=int((info or {}).get("duration") or 0) or None,
@@ -2373,12 +2982,13 @@ async def download_worker(worker_id: int):
                         caption=caption,
                     )
                 else:
-                    await bot.send_video(
+                    sent_msg = await bot.send_video(
                         chat_id,
                         video=inp,
                         caption=caption,
                         supports_streaming=True,
                     )
+                save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=file_size_mb)
 
             record_download_stat(user_id)
             try:
@@ -2406,7 +3016,7 @@ async def download_worker(worker_id: int):
 # ================= Startup & aiohttp Webhook Server =================
 async def init_runtime():
     global main_loop, download_queue, photo_semaphore, extract_semaphore
-    global telethon_upload_lock, webhook_lock, broadcast_lock, BOT_USERNAME
+    global telethon_upload_lock, webhook_lock, broadcast_lock, update_lock, BOT_USERNAME
 
     main_loop = asyncio.get_running_loop()
     download_queue = asyncio.Queue(maxsize=MAX_QUEUE_SIZE)
@@ -2415,6 +3025,7 @@ async def init_runtime():
     telethon_upload_lock = asyncio.Lock()
     webhook_lock = asyncio.Lock()
     broadcast_lock = asyncio.Lock()
+    update_lock = asyncio.Lock()
 
     for fn in os.listdir(DOWNLOAD_DIR):
         p = os.path.join(DOWNLOAD_DIR, fn)
@@ -2442,7 +3053,7 @@ async def init_runtime():
 
 
 async def handle_root(request: web.Request) -> web.Response:
-    return web.Response(text=f"Bot is running! (Async Pro Fast & Low-RAM | {webhook_status_msg})")
+    return web.Response(text=f"Bot is running! (VPS Pro • Search + Cache | {webhook_status_msg})")
 
 
 async def handle_fixwebhook(request: web.Request) -> web.Response:
@@ -2474,6 +3085,8 @@ async def on_shutdown(app: web.Application):
 
 
 async def run_local_polling():
+    global webhook_status_msg
+    webhook_status_msg = "💻 Local Async Polling"
     await init_runtime()
     await bot.delete_webhook(drop_pending_updates=True)
     print("💻 Local Async Polling Mode စတင်နေပါပြီ...")
