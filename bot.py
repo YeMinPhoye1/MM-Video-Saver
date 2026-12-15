@@ -175,18 +175,30 @@ def get_yt_js_runtimes() -> dict:
         return {"deno": {"path": deno}}
     return {}
 
+
 def get_js_runtime_label() -> str:
     rt = get_yt_js_runtimes()
     if not rt:
         return "❌ None"
-    names = []
     if "quickjs" in rt:
-        names.append("QuickJS")
+        return "✅ QuickJS (Ultra Low-RAM)"
     if "node" in rt:
-        names.append("Node(96MB)")
+        return "✅ Node(96MB)"
     if "deno" in rt:
-        names.append("Deno(192MB)")
-    return "✅ " + " + ".join(names)
+        return "✅ Deno(192MB)"
+    return "❌ None"
+
+
+def format_media_label(mode: str, quality: str) -> str:
+    if mode == "mp3":
+        return "Audio (M4A)" if quality == "m4a" else f"MP3 ({quality}kbps)"
+    return f"Video ({quality}p)"
+
+
+def format_quality_tag(mode: str, quality: str) -> str:
+    if mode == "mp3":
+        return "M4A" if quality == "m4a" else f"{quality}kbps"
+    return f"{quality}p"
 
 
 def bot_signature() -> str:
@@ -930,7 +942,7 @@ def build_main_menu(link_id: str) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="🎬 Video (MP4)", callback_data=f"menu|video|{link_id}"),
-                InlineKeyboardButton(text="🎵 Music (MP3)", callback_data=f"menu|mp3|{link_id}"),
+                InlineKeyboardButton(text="🎵 Music (Audio)", callback_data=f"menu|mp3|{link_id}"),
             ],
             [InlineKeyboardButton(text="🖼 Photo / Thumbnail", callback_data=f"dl|photo|best|{link_id}")],
         ]
@@ -956,9 +968,10 @@ def build_video_quality_menu(link_id: str) -> InlineKeyboardMarkup:
 def build_audio_quality_menu(link_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🎧 320 kbps (High Quality)", callback_data=f"dl|mp3|320|{link_id}")],
-            [InlineKeyboardButton(text="🎵 192 kbps (Standard)", callback_data=f"dl|mp3|192|{link_id}")],
-            [InlineKeyboardButton(text="⚡ 128 kbps (Small Size)", callback_data=f"dl|mp3|128|{link_id}")],
+            [InlineKeyboardButton(text="⚡ M4A (အမြန်ဆုံး • မူရင်းအသံ)", callback_data=f"dl|mp3|m4a|{link_id}")],
+            [InlineKeyboardButton(text="🎧 MP3 320 kbps (High Quality)", callback_data=f"dl|mp3|320|{link_id}")],
+            [InlineKeyboardButton(text="🎵 MP3 192 kbps (Standard)", callback_data=f"dl|mp3|192|{link_id}")],
+            [InlineKeyboardButton(text="📦 MP3 128 kbps (Small Size)", callback_data=f"dl|mp3|128|{link_id}")],
             [InlineKeyboardButton(text="🔙 နောက်သို့", callback_data=f"menu|back|{link_id}")],
         ]
     )
@@ -1400,7 +1413,7 @@ async def send_stats(message: Message):
         dl_count = total_downloads
 
     await message.reply(
-        f"📊 Bot Status (Async Pro Low-RAM)\n"
+        f"📊 Bot Status (Async Pro Fast & Low-RAM)\n"
         f"• Mode: {mode_str}\n"
         f"• Workers: {active_workers_count}/{MAX_WORKERS} busy | Queue: {q_size}/{MAX_QUEUE_SIZE}\n"
         f"• Direct CDN Hits (0MB): {direct_cdn_hits}\n"
@@ -1447,9 +1460,11 @@ async def yt_diagnostic(message: Message):
         js_rt = get_yt_js_runtimes()
         ydl_result = ""
 
-        diag_attempts = [("android_vr", False, ["android_vr"])]
+        diag_attempts = []
         if cookie_path:
             diag_attempts.append(("tv+cookies", True, ["tv"]))
+        diag_attempts.append(("android_vr", False, ["android_vr"]))
+        if cookie_path:
             diag_attempts.append(("web+cookies", True, ["web"]))
 
         try:
@@ -1520,7 +1535,7 @@ async def send_welcome(message: Message):
     welcome_text = (
         "မင်္ဂလာပါ! 🎬🎵🖼 All-in-One Downloader Bot မှ ကြိုဆိုပါတယ်။\n\n"
         "TikTok, Facebook, Instagram, Pinterest, X နဲ့ YouTube Link တွေကို ပို့လိုက်ပါ။\n"
-        "<b>Video (MP4)</b>, <b>Music (MP3)</b> နဲ့ <b>Photo / Slideshow / Thumbnail</b> တွေကို 2GB အထိ ကြိုက်ရာ ရွေးဒေါင်းနိုင်ပါတယ်။"
+        "<b>Video (MP4)</b>, <b>Music (M4A/MP3)</b> နဲ့ <b>Photo / Slideshow / Thumbnail</b> တွေကို 2GB အထိ ကြိုက်ရာ ရွေးဒေါင်းနိုင်ပါတယ်။"
     )
     await message.reply(
         welcome_text,
@@ -1632,7 +1647,7 @@ async def handle_callbacks(call: CallbackQuery):
             )
         elif action == "mp3":
             await safe_edit_text(
-                "🎵 <b>Music Quality (MP3)</b> ရွေးချယ်ပါ:",
+                "🎵 <b>Music Quality</b> ရွေးချယ်ပါ (⚡ <b>M4A</b> က အမြန်ဆုံးဖြစ်ပြီး ဖုန်းတိုင်းမှာ ဖွင့်လို့ရပါတယ်):",
                 chat_id,
                 msg_id,
                 reply_markup=build_audio_quality_menu(link_id),
@@ -1675,7 +1690,7 @@ async def handle_callbacks(call: CallbackQuery):
 
         await call.answer()
         active_user_jobs.add(user_id)
-        label = f"MP3 ({quality}kbps)" if mode == "mp3" else f"Video ({quality}p)"
+        label = format_media_label(mode, quality)
         await safe_edit_text(f"⏳ {label} ကို စတင်ချိတ်ဆက်နေပါတယ်... ခဏစောင့်ပါ။", chat_id, msg_id)
 
         asyncio.create_task(
@@ -1710,7 +1725,7 @@ async def process_media_request(
         job_id = uuid.uuid4().hex[:8]
         queued_job_ids.append(job_id)
         pos = len(queued_job_ids)
-        label = f"MP3 ({quality}kbps)" if mode == "mp3" else f"Video ({quality}p)"
+        label = format_media_label(mode, quality)
 
         if active_workers_count >= MAX_WORKERS or pos > 1:
             await safe_edit_text(
@@ -2041,7 +2056,7 @@ async def download_and_send_photos(chat_id: int, user_id: int, msg_id: int, url:
             free_memory()
 
 
-# ================= Worker Queue Video / MP3 Download စနစ် =================
+# ================= Worker Queue Video / Audio Download စနစ် =================
 def build_ydl_opts(
     outtmpl: str,
     mode: str,
@@ -2084,7 +2099,10 @@ def build_ydl_opts(
         opts["js_runtimes"] = js_rt
 
     if mode == "mp3":
-        if has_ffmpeg:
+        if quality == "m4a" or not has_ffmpeg:
+            # FFmpeg ပြန်မပြောင်းဘဲ မူရင်း M4A တန်းဒေါင်းမယ် (CPU 0% / 15-30 စက္ကန့်)
+            opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
+        else:
             opts["format"] = "bestaudio/best"
             opts["postprocessors"] = [
                 {
@@ -2093,9 +2111,8 @@ def build_ydl_opts(
                     "preferredquality": quality,
                 }
             ]
-            opts["postprocessor_args"] = {"extractaudio": ["-threads", "1"]}
-        else:
-            opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
+            # -compression_level 7 က 0.1 CPU မှာ MP3 Encode နှုန်းကို ပိုမြန်စေတယ်
+            opts["postprocessor_args"] = {"extractaudio": ["-threads", "1", "-compression_level", "7"]}
     else:
         if has_ffmpeg:
             opts["format"] = (
@@ -2132,7 +2149,7 @@ def _run_ytdlp_download_sync(
     outtmpl = os.path.join(DOWNLOAD_DIR, f"{file_prefix}%(id)s.%(ext)s")
     has_ffmpeg = shutil.which("ffmpeg") is not None
     is_yt = is_youtube_url(url)
-    label_name = f"MP3 ({quality}kbps)" if mode == "mp3" else f"Video ({quality}p)"
+    label_name = format_media_label(mode, quality)
 
     cookie_lines = []
     strategies = []
@@ -2142,10 +2159,11 @@ def _run_ytdlp_download_sync(
     if is_yt:
         yt_proxy, yt_proxy_label = get_youtube_proxy(auto_start=True)
         cookie_lines, _ = load_cookie_lines()
-        # Low-RAM အစီအစဉ်: android_vr -> tv+cookies -> web+cookies (QuickJS/Node 96MB)
-        strategies.append(("yt:android_vr", False, ["android_vr"], yt_proxy))
+        # Cookies ရှိရင် Bot စစ်မမိတဲ့ tv+cookies ကို အရင်သုံးမယ် (Fail စောင့်ချိန် မကုန်တော့ပါ)
         if cookie_lines:
             strategies.append(("yt:tv+cookies", True, ["tv"], yt_proxy))
+        strategies.append(("yt:android_vr", False, ["android_vr"], yt_proxy))
+        if cookie_lines:
             strategies.append(("yt:web+cookies", True, ["web"], yt_proxy))
     else:
         strategies.append(("direct", False, None, None))
@@ -2256,7 +2274,7 @@ async def download_worker(worker_id: int):
         active_workers_count += 1
         file_prefix = f"{chat_id}_{link_id}_{uuid.uuid4().hex[:6]}_"
         try:
-            label_name = f"MP3 ({quality}kbps)" if mode == "mp3" else f"Video ({quality}p)"
+            label_name = format_media_label(mode, quality)
             await safe_edit_text(f"⏳ {label_name} ကို Server မှ စတင်ဒေါင်းနေပါတယ်...", chat_id, msg_id)
 
             res = await asyncio.wait_for(
@@ -2301,10 +2319,11 @@ async def download_worker(worker_id: int):
             file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
             title = (info.get("title") or "Media") if info else "Media"
             uploader = (info.get("uploader") or "Unknown") if info else "Unknown"
+            q_tag = format_quality_tag(mode, quality)
             caption = (
-                f"🎵 {title[:100]} ({quality}kbps){bot_signature()}"
+                f"🎵 {title[:100]} ({q_tag}){bot_signature()}"
                 if mode == "mp3"
-                else f"🎬 {title[:100]} ({quality}p){bot_signature()}"
+                else f"🎬 {title[:100]} ({q_tag}){bot_signature()}"
             )
 
             if file_size_mb > 1950:
@@ -2414,7 +2433,7 @@ async def init_runtime():
 
 
 async def handle_root(request: web.Request) -> web.Response:
-    return web.Response(text=f"Bot is running! (Async Pro Low-RAM | {webhook_status_msg})")
+    return web.Response(text=f"Bot is running! (Async Pro Fast & Low-RAM | {webhook_status_msg})")
 
 
 async def handle_fixwebhook(request: web.Request) -> web.Response:
