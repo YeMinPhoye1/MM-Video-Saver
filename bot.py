@@ -179,6 +179,7 @@ pending_start_payloads: dict[int, str] = {}
 pending_referrers: dict[int, int] = {}
 pending_trim_sessions: dict[int, dict] = {}
 user_media_items: dict[str, dict] = {}
+known_file_titles: dict[str, dict] = {}
 user_playlists: dict[str, dict] = {}
 spotify_collections: dict[str, dict] = {}
 disabled_auto_groups: set[int] = set()
@@ -288,6 +289,125 @@ def format_duration_str(seconds) -> str:
 
 def bot_signature() -> str:
     return f"\n\n📥 Downloaded via @{BOT_USERNAME}" if BOT_USERNAME else ""
+
+
+def clean_media_title(raw: str | None) -> str:
+    if not raw:
+        return ""
+    lines = [ln.strip() for ln in str(raw).splitlines() if ln.strip()]
+    picked = ""
+    for ln in lines:
+        if "downloaded via @" in ln.lower():
+            continue
+        picked = ln
+        break
+    if not picked:
+        return ""
+    # Strip leading bot/media emojis and whitespace
+    picked = re.sub(r"^[\s🎬🎵🎶🎧✂️🌙🔊🖼📥🛠⭕🔥✨⚡📱📦🎤🎹🎸🎻🥁🎺🎷]+", "", picked).strip()
+    # Strip trailing bot quality/effect/trim tags iteratively
+    tag_pattern = re.compile(
+        r"\s*\((?:\d{3,4}p|HD|SD|M4A|\d{2,3}kbps|TikTok Audio|MP3 Extracted|Slowed \+ Reverb|Bass Boosted|\d{1,2}:\d{2}(?::\d{2})?-\d{1,2}:\d{2}(?::\d{2})?)\)\s*$",
+        re.IGNORECASE,
+    )
+    for _ in range(3):
+        updated = tag_pattern.sub("", picked).strip()
+        if updated == picked:
+            break
+        picked = updated
+    return picked[:90].strip()
+
+
+def is_ugly_internal_filename(name: str | None) -> bool:
+    if not name:
+        return True
+    stem = os.path.splitext(str(name).strip())[0].strip()
+    if not stem:
+        return True
+    # Old bot temp filenames: {chat_id}_{link_id}_{hex}_{id} or mt_{chat_id}_{hex}_...
+    if re.match(r"^\d{5,}_[0-9a-fA-F]{6,}_", stem):
+        return True
+    if re.match(r"^mt_\d+_[0-9a-fA-F]{6,}_", stem, re.IGNORECASE):
+        return True
+    # Generic phone / Telegram / random hex filenames
+    if re.fullmatch(r"(?:VID|AUD|IMG|DOC|PTT|VIDEO|AUDIO|FILE|VOICE)[-_]?\d{4,}[_\-\da-zA-Z]*", stem, re.IGNORECASE):
+        return True
+    if re.fullmatch(r"[0-9a-fA-F_-]{10,}", stem):
+        return True
+    if re.fullmatch(r"\d{6,}", stem):
+        return True
+    return False
+
+
+def sanitize_filename(title: str | None, ext: str, fallback: str = "Media") -> str:
+    clean_ext = re.sub(r"[^a-zA-Z0-9]", "", (ext or "").lstrip(".")) or "bin"
+    base = clean_media_title(title) or fallback
+    # Replace filesystem-invalid characters
+    base = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", base)
+    base = re.sub(r"\s+", " ", base).strip(" .-")
+    if not base or is_ugly_internal_filename(base):
+        base = fallback
+    if len(base) > 75:
+        base = base[:75].rstrip(" .-")
+    return f"{base}.{clean_ext}"
+
+
+def remember_sent_file_meta(sent_msg: Message | None, title: str, performer: str = ""):
+    if not sent_msg:
+        return
+    clean_t = clean_media_title(title)
+    if not clean_t or is_ugly_internal_filename(clean_t):
+        return
+    clean_p = (performer or "").strip()[:64]
+    if clean_p.lower() == "unknown":
+        clean_p = ""
+    uid_key = None
+    if sent_msg.audio:
+        uid_key = sent_msg.audio.file_unique_id
+    elif sent_msg.video:
+        uid_key = sent_msg.video.file_unique_id
+    elif sent_msg.document:
+        uid_key = sent_msg.document.file_unique_id
+    if not uid_key:
+        return
+    with cache_lock:
+        if len(known_file_titles) >= 1500:
+            known_file_titles.pop(next(iter(known_file_titles)), None)
+        known_file_titles[uid_key] = {"title": clean_t, "performer": clean_p}
+
+
+def probe_file_metadata_sync(file_path: str) -> tuple[str, str]:
+    if not shutil.which("ffprobe"):
+        return "", ""
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                file_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return "", ""
+        tags = (json.loads(res.stdout).get("format") or {}).get("tags") or {}
+        lower_tags = {str(k).lower(): str(v).strip() for k, v in tags.items() if v}
+        raw_t = lower_tags.get("title") or ""
+        raw_a = lower_tags.get("artist") or lower_tags.get("album_artist") or ""
+        clean_t = clean_media_title(raw_t)
+        if clean_t and is_ugly_internal_filename(clean_t):
+            clean_t = ""
+        if raw_a.lower() == "unknown":
+            raw_a = ""
+        return clean_t[:80], raw_a[:64]
+    except Exception:
+        return "", ""
 
 
 def store_user_link(url: str, title: str | None = None) -> str:
@@ -995,9 +1115,18 @@ def save_media_cache(
         asyncio.create_task(asyncio.to_thread(_save_cache_firestore_sync, cache_key, entry))
 
 
-def save_sent_message_cache(url: str, mode: str, quality: str, sent_msg: Message | None, title: str, size_mb: float = 0.0):
+def save_sent_message_cache(
+    url: str,
+    mode: str,
+    quality: str,
+    sent_msg: Message | None,
+    title: str,
+    size_mb: float = 0.0,
+    performer: str = "",
+):
     if not sent_msg:
         return
+    remember_sent_file_meta(sent_msg, title, performer=performer)
     file_id = None
     media_type = None
     if sent_msg.audio:
@@ -1086,9 +1215,9 @@ async def try_send_cached_media(
     reply_params = make_reply_params(reply_to_msg_id)
     try:
         if media_type == "audio":
-            await bot.send_audio(chat_id, audio=file_id, caption=caption, reply_parameters=reply_params)
+            sent_cached = await bot.send_audio(chat_id, audio=file_id, caption=caption, reply_parameters=reply_params)
         elif media_type == "video":
-            await bot.send_video(
+            sent_cached = await bot.send_video(
                 chat_id,
                 video=file_id,
                 caption=caption,
@@ -1096,7 +1225,8 @@ async def try_send_cached_media(
                 reply_parameters=reply_params,
             )
         else:
-            await bot.send_document(chat_id, document=file_id, caption=caption, reply_parameters=reply_params)
+            sent_cached = await bot.send_document(chat_id, document=file_id, caption=caption, reply_parameters=reply_params)
+        remember_sent_file_meta(sent_cached, title)
 
         cache_hits += 1
         record_download_stat(user_id)
@@ -1146,7 +1276,7 @@ async def upload_via_telethon(
 
     async with telethon_upload_lock:
         from telethon import TelegramClient
-        from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo, InputPeerUser
+        from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeFilename, DocumentAttributeVideo, InputPeerUser
         from telethon.utils import pack_bot_file_id
 
         telethon_status_msg = "📤 Uploading (2GB Mode)..."
@@ -1185,7 +1315,13 @@ async def upload_via_telethon(
             title = ((info or {}).get("title") or "Media")[:64]
             performer = ((info or {}).get("uploader") or "Unknown")[:64]
 
-            attributes = []
+            file_ext = os.path.splitext(file_path)[1].lstrip(".") or ("mp3" if mode == "mp3" else "mp4")
+            clean_fname = sanitize_filename(
+                (info or {}).get("title") or title,
+                file_ext,
+                fallback="Audio" if mode == "mp3" else "Video",
+            )
+            attributes = [DocumentAttributeFilename(file_name=clean_fname)]
             if mode == "mp3":
                 attributes.append(DocumentAttributeAudio(duration=duration, title=title, performer=performer))
             else:
@@ -2116,24 +2252,37 @@ async def run_media_tool_job(
             tg_file = await bot.get_file(item["file_id"])
             await bot.download_file(tg_file.file_path, destination=in_path)
 
-            base_title = (item.get("title") or "Media")[:60]
+            base_title = clean_media_title(item.get("title")) or "Media"
+            performer = (item.get("performer") or "").strip()[:64]
             kind = item.get("kind", "audio")
+
+            # Generic title ဖြစ်နေရင် ဖိုင်အတွင်း embedded metadata (ffprobe) ထဲက မူရင်းနာမည် ထပ်ရှာမည်
+            if base_title in ("Video", "Audio", "Media", "Voice Note", "Video Note"):
+                probed_t, probed_a = await asyncio.to_thread(probe_file_metadata_sync, in_path)
+                if probed_t:
+                    base_title = probed_t
+                if probed_a and not performer:
+                    performer = probed_a
+            base_title = base_title[:64]
 
             if action == "mp3":
                 await safe_edit_text("🎵 MP3 အသံသီးသန့် ခွဲထုတ်နေပါတယ်...", chat_id, msg_id)
                 out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}out.mp3")
-                ok, err = await asyncio.to_thread(
-                    _run_ffmpeg_sync,
-                    ["ffmpeg", "-y", "-i", in_path, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-threads", "1", out_path],
-                )
+                cmd = ["ffmpeg", "-y", "-i", in_path, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-metadata", f"title={base_title}"]
+                if performer:
+                    cmd += ["-metadata", f"artist={performer}"]
+                cmd += ["-threads", "1", out_path]
+                ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd)
                 if not ok or not os.path.exists(out_path):
                     raise RuntimeError(err or "MP3 conversion failed")
-                await bot.send_audio(
+                sent_mt = await bot.send_audio(
                     chat_id,
-                    audio=FSInputFile(out_path),
+                    audio=FSInputFile(out_path, filename=sanitize_filename(base_title, "mp3", "Audio")),
                     title=base_title,
+                    performer=performer or None,
                     caption=f"🎵 {base_title} (MP3 Extracted){bot_signature()}",
                 )
+                remember_sent_file_meta(sent_mt, base_title, performer)
 
             elif action == "vnote":
                 await safe_edit_text("⭕ Video Note (အဝိုင်းဗီဒီယို) ပြောင်းနေပါတယ်...", chat_id, msg_id)
@@ -2174,6 +2323,7 @@ async def run_media_tool_job(
             elif action == "slowed":
                 await safe_edit_text("🌙 Slowed + Reverb Effect ထည့်နေပါတယ်...", chat_id, msg_id)
                 out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}slowed.mp3")
+                out_title = f"{base_title} (Slowed + Reverb)"[:64]
                 cmd = [
                     "ffmpeg",
                     "-y",
@@ -2186,23 +2336,28 @@ async def run_media_tool_job(
                     "libmp3lame",
                     "-b:a",
                     "192k",
-                    "-threads",
-                    "1",
-                    out_path,
+                    "-metadata",
+                    f"title={out_title}",
                 ]
+                if performer:
+                    cmd += ["-metadata", f"artist={performer}"]
+                cmd += ["-threads", "1", out_path]
                 ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd)
                 if not ok or not os.path.exists(out_path):
                     raise RuntimeError(err or "Slowed + Reverb failed")
-                await bot.send_audio(
+                sent_mt = await bot.send_audio(
                     chat_id,
-                    audio=FSInputFile(out_path),
-                    title=f"{base_title} (Slowed + Reverb)"[:64],
+                    audio=FSInputFile(out_path, filename=sanitize_filename(out_title, "mp3", "Slowed")),
+                    title=out_title,
+                    performer=performer or None,
                     caption=f"🌙 {base_title} (Slowed + Reverb){bot_signature()}",
                 )
+                remember_sent_file_meta(sent_mt, base_title, performer)
 
             elif action == "bass":
                 await safe_edit_text("🔊 Bass Boost Effect ထည့်နေပါတယ်...", chat_id, msg_id)
                 out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}bass.mp3")
+                out_title = f"{base_title} (Bass Boosted)"[:64]
                 cmd = [
                     "ffmpeg",
                     "-y",
@@ -2215,19 +2370,23 @@ async def run_media_tool_job(
                     "libmp3lame",
                     "-b:a",
                     "192k",
-                    "-threads",
-                    "1",
-                    out_path,
+                    "-metadata",
+                    f"title={out_title}",
                 ]
+                if performer:
+                    cmd += ["-metadata", f"artist={performer}"]
+                cmd += ["-threads", "1", out_path]
                 ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd)
                 if not ok or not os.path.exists(out_path):
                     raise RuntimeError(err or "Bass Boost failed")
-                await bot.send_audio(
+                sent_mt = await bot.send_audio(
                     chat_id,
-                    audio=FSInputFile(out_path),
-                    title=f"{base_title} (Bass Boosted)"[:64],
+                    audio=FSInputFile(out_path, filename=sanitize_filename(out_title, "mp3", "BassBoost")),
+                    title=out_title,
+                    performer=performer or None,
                     caption=f"🔊 {base_title} (Bass Boosted){bot_signature()}",
                 )
+                remember_sent_file_meta(sent_mt, base_title, performer)
 
             elif action == "trim" and trim_range:
                 start_s, end_s = trim_range
@@ -2259,6 +2418,8 @@ async def run_media_tool_job(
                         "aac",
                         "-b:a",
                         "128k",
+                        "-metadata",
+                        f"title={base_title}",
                         "-movflags",
                         "+faststart",
                         "-threads",
@@ -2268,14 +2429,16 @@ async def run_media_tool_job(
                     ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd, 150)
                     if not ok or not os.path.exists(out_path):
                         raise RuntimeError(err or "Video trim failed")
-                    await bot.send_video(
+                    sent_mt = await bot.send_video(
                         chat_id,
-                        video=FSInputFile(out_path),
+                        video=FSInputFile(out_path, filename=sanitize_filename(f"{base_title} ({tag})", "mp4", "Trimmed")),
                         caption=f"✂️ {base_title} ({tag}){bot_signature()}",
                         supports_streaming=True,
                     )
+                    remember_sent_file_meta(sent_mt, base_title, performer)
                 else:
                     out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}trim.mp3")
+                    out_title = f"{base_title} ({tag})"[:64]
                     cmd = [
                         "ffmpeg",
                         "-y",
@@ -2290,19 +2453,23 @@ async def run_media_tool_job(
                         "libmp3lame",
                         "-b:a",
                         "192k",
-                        "-threads",
-                        "1",
-                        out_path,
+                        "-metadata",
+                        f"title={out_title}",
                     ]
+                    if performer:
+                        cmd += ["-metadata", f"artist={performer}"]
+                    cmd += ["-threads", "1", out_path]
                     ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd)
                     if not ok or not os.path.exists(out_path):
                         raise RuntimeError(err or "Audio trim failed")
-                    await bot.send_audio(
+                    sent_mt = await bot.send_audio(
                         chat_id,
-                        audio=FSInputFile(out_path),
-                        title=f"{base_title} ({tag})"[:64],
+                        audio=FSInputFile(out_path, filename=sanitize_filename(out_title, "mp3", "Trimmed")),
+                        title=out_title,
+                        performer=performer or None,
                         caption=f"✂️ {base_title} ({tag}){bot_signature()}",
                     )
+                    remember_sent_file_meta(sent_mt, base_title, performer)
 
             elif action == "shazam":
                 await safe_edit_text("🎧 သီချင်းအသံကို Shazam နဲ့ စစ်ဆေးဖော်ထုတ်နေပါတယ်...", chat_id, msg_id)
@@ -3865,19 +4032,25 @@ async def handle_media_upload(message: Message):
 
     media_obj = None
     kind = ""
-    title = "Media"
+    title = ""
+    performer = ""
     duration = 0
+    raw_file_name = ""
 
     if message.video:
         media_obj = message.video
         kind = "video"
-        title = (message.caption or message.video.file_name or "Video").splitlines()[0][:60]
+        raw_file_name = message.video.file_name or ""
         duration = int(message.video.duration or 0)
     elif message.audio:
         media_obj = message.audio
         kind = "audio"
-        title = (message.audio.title or message.audio.file_name or "Audio")[:60]
+        raw_file_name = message.audio.file_name or ""
         duration = int(message.audio.duration or 0)
+        if message.audio.performer and message.audio.performer.strip().lower() != "unknown":
+            performer = message.audio.performer.strip()[:64]
+        if message.audio.title and not is_ugly_internal_filename(message.audio.title):
+            title = clean_media_title(message.audio.title)
     elif message.voice:
         media_obj = message.voice
         kind = "voice"
@@ -3892,6 +4065,29 @@ async def handle_media_upload(message: Message):
     if not media_obj:
         return
 
+    # 1) Bot ကိုယ်တိုင် အရင်ပို့ပေးထားတဲ့ ဖိုင်ဆို မူရင်းသီချင်းနာမည် ပြန်ယူမည်
+    with cache_lock:
+        remembered = known_file_titles.get(media_obj.file_unique_id)
+    if remembered:
+        if not title and remembered.get("title"):
+            title = remembered["title"]
+        if not performer and remembered.get("performer"):
+            performer = remembered["performer"]
+
+    # 2) Caption ပါရင် Caption ပထမကြောင်းကို သန့်ရှင်းပြီး ယူမည်
+    if not title and message.caption:
+        cap_title = clean_media_title(message.caption)
+        if cap_title and not is_ugly_internal_filename(cap_title):
+            title = cap_title
+
+    # 3) File name သန့်ရင် Extension ဖြုတ်ပြီး ယူမည် (5573233402_...mp4 လို ယာယီနာမည်တွေကို ကျော်မည်)
+    if not title and raw_file_name and not is_ugly_internal_filename(raw_file_name):
+        stem = os.path.splitext(raw_file_name)[0]
+        title = clean_media_title(stem)
+
+    if not title:
+        title = {"video": "Video", "audio": "Audio", "voice": "Voice Note", "video_note": "Video Note"}.get(kind, "Media")
+
     fsize = int(media_obj.file_size or 0)
     if fsize > 20 * 1024 * 1024:
         await message.reply("⚠️ Media Tools (MP3 / Video Note / Trim / Effects / Shazam) က 20MB အောက် ဖိုင်တွေအတွက်သာ အလုပ်လုပ်ပါတယ်။")
@@ -3904,7 +4100,8 @@ async def handle_media_upload(message: Message):
     user_media_items[media_id] = {
         "file_id": media_obj.file_id,
         "kind": kind,
-        "title": title,
+        "title": title[:75],
+        "performer": performer,
         "duration": duration,
         "file_size": fsize,
     }
@@ -5023,7 +5220,9 @@ async def download_worker(worker_id: int):
                     continue
             else:
                 await safe_edit_text(f"📤 ဖိုင်ပို့နေပါတယ် ({file_size_mb:.1f} MB)...", chat_id, msg_id)
-                inp = FSInputFile(file_path)
+                file_ext = os.path.splitext(file_path)[1].lstrip(".") or ("mp3" if mode == "mp3" else "mp4")
+                clean_fname = sanitize_filename(title, file_ext, fallback="Audio" if mode == "mp3" else "Video")
+                inp = FSInputFile(file_path, filename=clean_fname)
                 reply_params = make_reply_params(reply_to_msg_id)
                 if mode == "mp3":
                     sent_msg = await bot.send_audio(
@@ -5043,7 +5242,7 @@ async def download_worker(worker_id: int):
                         supports_streaming=True,
                         reply_parameters=reply_params,
                     )
-                save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=file_size_mb)
+                save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=file_size_mb, performer=uploader)
 
             record_download_stat(user_id)
             try:
