@@ -55,8 +55,9 @@ try:
 except Exception:
     pass
 
-# Telethon ကို စတက်ချိန် RAM ထဲ မတင်သေးဘဲ 50MB+ ဖိုင်ပို့မှ Import လုပ်မည် (~35MB RAM သက်သာ)
+# Telethon နှင့် ShazamIO ကို စတက်ချိန် RAM ထဲ မတင်သေးဘဲ လိုအပ်မှ Import လုပ်မည်
 HAS_TELETHON = importlib.util.find_spec("telethon") is not None
+HAS_SHAZAMIO = importlib.util.find_spec("shazamio") is not None
 
 try:
     import firebase_admin
@@ -81,6 +82,7 @@ PROXY_URL = os.getenv("PROXY_URL", "").strip()
 # Worker Queue Setting (Render Free=1, VPS=3 စသည်ဖြင့် Environment မှာ ပြောင်းနိုင်)
 MAX_WORKERS = max(1, int(os.getenv("MAX_WORKERS", "1")))
 MAX_QUEUE_SIZE = max(3, int(os.getenv("MAX_QUEUE_SIZE", "8")))
+DEFAULT_DAILY_LIMIT = max(0, int(os.getenv("DAILY_LIMIT", "0")))
 
 # Telethon (MTProto 2GB Upload - 50MB ကျော်မှသာ On-Demand ဖွင့်မည်)
 RAW_API_ID = os.getenv("API_ID", "").strip()
@@ -162,6 +164,7 @@ main_loop: asyncio.AbstractEventLoop | None = None
 download_queue: asyncio.Queue | None = None
 photo_semaphore: asyncio.Semaphore | None = None
 extract_semaphore: asyncio.Semaphore | None = None
+media_tools_semaphore: asyncio.Semaphore | None = None
 telethon_upload_lock: asyncio.Lock | None = None
 webhook_lock: asyncio.Lock | None = None
 broadcast_lock: asyncio.Lock | None = None
@@ -173,6 +176,11 @@ user_link_titles: dict[str, str] = {}
 media_cache: dict[str, dict] = {}
 pending_broadcasts: dict[str, dict] = {}
 pending_start_payloads: dict[int, str] = {}
+pending_referrers: dict[int, int] = {}
+pending_trim_sessions: dict[int, dict] = {}
+user_media_items: dict[str, dict] = {}
+user_playlists: dict[str, dict] = {}
+spotify_collections: dict[str, dict] = {}
 disabled_auto_groups: set[int] = set()
 recent_group_links: dict[tuple[int, str], float] = {}
 active_user_jobs: set[int] = set()
@@ -182,7 +190,18 @@ direct_cdn_hits = 0
 cache_hits = 0
 group_auto_hits = 0
 inline_query_hits = 0
+media_tools_hits = 0
+spotify_hits = 0
 broadcast_running = False
+
+# Security & Health Alerts
+banned_users: dict[int, str] = {}
+daily_download_limit = DEFAULT_DAILY_LIMIT
+daily_user_counts: dict[tuple[int, str], int] = {}
+user_profiles: dict[int, dict] = {}
+last_cookie_alert_ts = 0.0
+last_disk_alert_ts = 0.0
+last_ram_alert_ts = 0.0
 
 warp_proc = None
 warp_proxy_url = None
@@ -451,6 +470,7 @@ def sync_users_from_firestore(client) -> int:
     loaded_all = set()
     loaded_verified = set()
     loaded_blocked = set()
+    loaded_profiles = {}
 
     for doc in client.collection("bot_users").stream():
         data = doc.to_dict() or {}
@@ -463,12 +483,28 @@ def sync_users_from_firestore(client) -> int:
                 loaded_verified.add(uid)
             if data.get("blocked", False):
                 loaded_blocked.add(uid)
+            loaded_profiles[uid] = {
+                "first_name": str(data.get("first_name") or "User")[:40],
+                "username": str(data.get("username") or "")[:40],
+                "referrals": int(data.get("referrals") or 0),
+                "downloads": int(data.get("downloads") or 0),
+                "referred_by": data.get("referred_by"),
+            }
 
     with users_lock:
         all_users.update(loaded_all)
         verified_users.update(loaded_verified)
         blocked_users.clear()
         blocked_users.update(loaded_blocked)
+        for uid, prof in loaded_profiles.items():
+            existing = user_profiles.get(uid) or {}
+            user_profiles[uid] = {
+                "first_name": prof["first_name"] or existing.get("first_name") or "User",
+                "username": prof["username"] or existing.get("username") or "",
+                "referrals": max(int(existing.get("referrals") or 0), prof["referrals"]),
+                "downloads": max(int(existing.get("downloads") or 0), prof["downloads"]),
+                "referred_by": prof["referred_by"] if prof["referred_by"] is not None else existing.get("referred_by"),
+            }
         return len(all_users)
 
 
@@ -515,6 +551,23 @@ def init_database() -> bool:
                                 disabled_auto_groups.add(gid)
             except Exception as ge:
                 print(f"[Firestore Group Settings Load Error]: {ge}")
+
+            try:
+                sec_doc = client.collection("bot_meta").document("security").get()
+                if sec_doc.exists:
+                    sec_data = sec_doc.to_dict() or {}
+                    raw_banned = sec_data.get("banned_users") or {}
+                    loaded_limit = sec_data.get("daily_limit")
+                    with users_lock:
+                        banned_users.clear()
+                        if isinstance(raw_banned, dict):
+                            for k, v in raw_banned.items():
+                                if str(k).isdigit():
+                                    banned_users[int(k)] = str(v or "Banned")[:120]
+                        if isinstance(loaded_limit, int) and loaded_limit >= 0:
+                            globals()["daily_download_limit"] = loaded_limit
+            except Exception as se:
+                print(f"[Firestore Security Load Error]: {se}")
 
             firestore_db = client
             db_status_msg = f"✅ Firebase Firestore ({src})"
@@ -577,6 +630,12 @@ def save_user_record(user, verified: bool = False):
         is_new = user_id not in all_users
         newly_verified = verified and (user_id not in verified_users)
         was_blocked = user_id in blocked_users
+        prof = user_profiles.get(user_id) or {"first_name": first_name or "User", "username": username, "referrals": 0, "downloads": 0, "referred_by": None}
+        if first_name:
+            prof["first_name"] = first_name[:40]
+        if username:
+            prof["username"] = username[:40]
+        user_profiles[user_id] = prof
         if is_new:
             all_users.add(user_id)
             should_sync = True
@@ -613,12 +672,220 @@ def _increment_download_firestore(user_id: int):
         print(f"[Firestore Download Stat Error]: {e}")
 
 
+def get_mm_today_str() -> str:
+    return datetime.now(timezone(timedelta(hours=6, minutes=30))).strftime("%Y-%m-%d")
+
+
 def record_download_stat(user_id: int):
     global total_downloads
+    today_key = (user_id, get_mm_today_str())
     with users_lock:
         total_downloads += 1
+        daily_user_counts[today_key] = daily_user_counts.get(today_key, 0) + 1
+        if len(daily_user_counts) > 5000:
+            today_str = today_key[1]
+            for k in [k for k in daily_user_counts if k[1] != today_str]:
+                daily_user_counts.pop(k, None)
+        prof = user_profiles.get(user_id)
+        if prof is not None:
+            prof["downloads"] = int(prof.get("downloads") or 0) + 1
     if firestore_db is not None:
         asyncio.create_task(asyncio.to_thread(_increment_download_firestore, user_id))
+
+
+def _save_security_firestore_sync(banned_snapshot: dict[str, str], limit_val: int):
+    if firestore_db is None:
+        return
+    try:
+        firestore_db.collection("bot_meta").document("security").set(
+            {
+                "banned_users": banned_snapshot,
+                "daily_limit": limit_val,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            },
+            merge=True,
+        )
+    except Exception as e:
+        print(f"[Firestore Security Save Error]: {e}")
+
+
+def is_user_banned(user_id: int) -> bool:
+    if user_id in OWNER_IDS:
+        return False
+    return user_id in banned_users
+
+
+def check_daily_limit(user_id: int) -> tuple[bool, int, int]:
+    """Returns (allowed, used_today, limit)."""
+    if user_id in OWNER_IDS or daily_download_limit <= 0:
+        return True, 0, daily_download_limit
+    used = daily_user_counts.get((user_id, get_mm_today_str()), 0)
+    return (used < daily_download_limit), used, daily_download_limit
+
+
+def _credit_referral_firestore_sync(referrer_id: int, new_user_id: int):
+    if firestore_db is None:
+        return
+    try:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        firestore_db.collection("bot_users").document(str(referrer_id)).set(
+            {"referrals": firestore.Increment(1), "last_referral_at": now_iso},
+            merge=True,
+        )
+        firestore_db.collection("bot_users").document(str(new_user_id)).set(
+            {"referred_by": referrer_id},
+            merge=True,
+        )
+    except Exception as e:
+        print(f"[Firestore Referral Credit Error]: {e}")
+
+
+async def credit_referral_if_pending(user):
+    if not user:
+        return
+    referrer_id = pending_referrers.pop(user.id, None)
+    if not referrer_id or referrer_id == user.id:
+        return
+
+    with users_lock:
+        prof = user_profiles.get(user.id) or {"first_name": user.first_name or "User", "username": user.username or "", "referrals": 0, "downloads": 0, "referred_by": None}
+        if prof.get("referred_by"):
+            return
+        prof["referred_by"] = referrer_id
+        user_profiles[user.id] = prof
+
+        ref_prof = user_profiles.get(referrer_id) or {"first_name": "User", "username": "", "referrals": 0, "downloads": 0, "referred_by": None}
+        ref_prof["referrals"] = int(ref_prof.get("referrals") or 0) + 1
+        new_ref_total = ref_prof["referrals"]
+        user_profiles[referrer_id] = ref_prof
+
+    if firestore_db is not None:
+        asyncio.create_task(asyncio.to_thread(_credit_referral_firestore_sync, referrer_id, user.id))
+
+    try:
+        new_name = html.escape((user.first_name or "သူငယ်ချင်း")[:40])
+        await bot.send_message(
+            referrer_id,
+            f"🎉 <b>ဖိတ်ခေါ်မှု အောင်မြင်ပါတယ်!</b>\n\n"
+            f"• ဝင်ရောက်လာသူ: <b>{new_name}</b>\n"
+            f"• သင်စုစုပေါင်း ဖိတ်ခေါ်ပြီး: <b>{new_ref_total} ဦး</b>\n\n"
+            f"🏆 အဆင့်ကြည့်ရန် <code>/top</code> ကို နှိပ်နိုင်ပါတယ်။",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        pass
+
+
+# ================= VPS Health Monitor & Auto Alerts =================
+def get_vps_system_stats() -> dict:
+    info = {
+        "ram_used_mb": None,
+        "ram_total_mb": None,
+        "ram_avail_mb": None,
+        "ram_pct": None,
+        "disk_used_gb": None,
+        "disk_total_gb": None,
+        "disk_free_gb": None,
+        "disk_pct": None,
+        "uptime_str": None,
+    }
+    try:
+        if os.path.exists("/proc/meminfo"):
+            mem = {}
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        mem[parts[0].rstrip(":")] = int(parts[1])
+            total_kb = mem.get("MemTotal", 0)
+            avail_kb = mem.get("MemAvailable", mem.get("MemFree", 0))
+            if total_kb > 0:
+                used_kb = max(0, total_kb - avail_kb)
+                info["ram_total_mb"] = round(total_kb / 1024)
+                info["ram_avail_mb"] = round(avail_kb / 1024)
+                info["ram_used_mb"] = round(used_kb / 1024)
+                info["ram_pct"] = round(used_kb * 100.0 / total_kb, 1)
+    except Exception:
+        pass
+
+    try:
+        du = shutil.disk_usage(".")
+        if du.total > 0:
+            info["disk_total_gb"] = round(du.total / (1024 ** 3), 2)
+            info["disk_used_gb"] = round(du.used / (1024 ** 3), 2)
+            info["disk_free_gb"] = round(du.free / (1024 ** 3), 2)
+            info["disk_pct"] = round(du.used * 100.0 / du.total, 1)
+    except Exception:
+        pass
+
+    try:
+        if os.path.exists("/proc/uptime"):
+            with open("/proc/uptime", "r", encoding="utf-8") as f:
+                secs = int(float(f.read().split()[0]))
+            days, rem = divmod(secs, 86400)
+            hours, rem = divmod(rem, 3600)
+            mins, _ = divmod(rem, 60)
+            info["uptime_str"] = f"{days}d {hours}h {mins}m" if days > 0 else f"{hours}h {mins}m"
+    except Exception:
+        pass
+
+    return info
+
+
+async def notify_owners_alert(text: str):
+    for owner_id in OWNER_IDS:
+        try:
+            await bot.send_message(
+                owner_id,
+                text,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except Exception:
+            pass
+
+
+def trigger_cookie_expiry_alert(sample_url: str = ""):
+    global last_cookie_alert_ts
+    now = time.time()
+    if now - last_cookie_alert_ts < 1800:
+        return
+    last_cookie_alert_ts = now
+    url_part = f"\n• Link: <code>{html.escape(sample_url[:100])}</code>" if sample_url else ""
+    alert_msg = (
+        f"🍪 <b>Auto Alert: YouTube Cookies သက်တမ်းကုန်နေနိုင်ပါတယ်!</b>\n\n"
+        f"YouTube က Bot စစ်နေလို့ ဒေါင်းမရဖြစ်နေပါတယ်။{url_part}\n\n"
+        f"👉 <code>cookies.txt</code> အသစ်ကို ဒီ Chat ထဲပို့ပြီး <code>/setcookies</code> နဲ့ ချက်ချင်းလဲလိုက်ပါ။"
+    )
+    asyncio.create_task(notify_owners_alert(alert_msg))
+
+
+async def vps_health_monitor_loop():
+    global last_disk_alert_ts, last_ram_alert_ts
+    await asyncio.sleep(60)
+    while True:
+        try:
+            st = get_vps_system_stats()
+            now = time.time()
+            if st["disk_pct"] is not None and st["disk_pct"] >= 85.0 and (now - last_disk_alert_ts >= 21600):
+                last_disk_alert_ts = now
+                await notify_owners_alert(
+                    f"⚠️ <b>VPS Disk Alert!</b>\n\n"
+                    f"• Disk Usage: <b>{st['disk_used_gb']} GB / {st['disk_total_gb']} GB ({st['disk_pct']}%)</b>\n"
+                    f"• Free Space: <b>{st['disk_free_gb']} GB</b>\n\n"
+                    f"👉 ဖိုင်အဟောင်းများ စစ်ဆေးဖျက်ပေးပါ။"
+                )
+            if st["ram_avail_mb"] is not None and st["ram_avail_mb"] <= 150 and (now - last_ram_alert_ts >= 21600):
+                last_ram_alert_ts = now
+                await notify_owners_alert(
+                    f"⚠️ <b>VPS RAM Low Alert!</b>\n\n"
+                    f"• RAM Used: <b>{st['ram_used_mb']} MB / {st['ram_total_mb']} MB ({st['ram_pct']}%)</b>\n"
+                    f"• Available: <b>{st['ram_avail_mb']} MB</b>\n\n"
+                    f"👉 လိုအပ်ရင် <code>/update force</code> နဲ့ Bot Restart ချပေးပါ။"
+                )
+        except Exception as e:
+            print(f"[VPS Health Monitor Error]: {e}")
+        await asyncio.sleep(1800)
 
 
 load_local_users()
@@ -1174,6 +1441,68 @@ def extract_youtube_id(url: str) -> str | None:
     return match.group(1) if match else None
 
 
+def extract_youtube_playlist_id(url: str) -> str | None:
+    if not is_youtube_url(url):
+        return None
+    try:
+        qs = dict(parse_qsl(urlparse(url).query))
+        pl_id = (qs.get("list") or "").strip()
+        if pl_id and len(pl_id) >= 10:
+            return pl_id
+    except Exception:
+        pass
+    return None
+
+
+def is_youtube_playlist_only_url(url: str) -> bool:
+    if not is_youtube_url(url):
+        return False
+    try:
+        p = urlparse(url)
+        return "/playlist" in (p.path or "").lower() and extract_youtube_playlist_id(url) is not None
+    except Exception:
+        return False
+
+
+def is_spotify_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+        return any(
+            host == d or host.endswith("." + d)
+            for d in ("open.spotify.com", "spotify.com", "spotify.link", "spoti.fi")
+        )
+    except Exception:
+        return False
+
+
+def parse_timestamp_seconds(token: str) -> float | None:
+    token = token.strip()
+    if not token:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", token):
+        return float(token)
+    parts = token.split(":")
+    if len(parts) == 2 and all(re.fullmatch(r"\d+(?:\.\d+)?", p) for p in parts):
+        return int(float(parts[0])) * 60 + float(parts[1])
+    if len(parts) == 3 and all(re.fullmatch(r"\d+(?:\.\d+)?", p) for p in parts):
+        return int(float(parts[0])) * 3600 + int(float(parts[1])) * 60 + float(parts[2])
+    return None
+
+
+def parse_trim_range(text: str) -> tuple[float, float] | None:
+    if not text:
+        return None
+    cleaned = text.strip().replace("–", "-").replace("—", "-").replace(" to ", "-")
+    m = re.fullmatch(r"([\d:.]+)\s*-\s*([\d:.]+)", cleaned)
+    if not m:
+        return None
+    start = parse_timestamp_seconds(m.group(1))
+    end = parse_timestamp_seconds(m.group(2))
+    if start is None or end is None or start < 0 or end <= start:
+        return None
+    return start, end
+
+
 class YtdlpLogger:
     def __init__(self):
         self.warnings = []
@@ -1356,6 +1685,697 @@ async def handle_youtube_search(message: Message, query: str):
     )
 
 
+# ================= Spotify Link -> YouTube Audio/Video Resolver =================
+def _resolve_spotify_sync(url: str) -> dict | None:
+    final_url = url.strip()
+    try:
+        r_head = requests.get(final_url, headers=BROWSER_HEADERS, timeout=12, allow_redirects=True)
+        if r_head.url:
+            final_url = r_head.url
+        page_html = r_head.text[:400000] if r_head.status_code == 200 else ""
+    except Exception as e:
+        print(f"[Spotify Fetch Error]: {e}")
+        page_html = ""
+
+    m_kind = re.search(r"open\.spotify\.com/(?:intl-[a-z-]+/)?(track|playlist|album)/([A-Za-z0-9]+)", final_url)
+    kind = m_kind.group(1) if m_kind else "track"
+    sp_id = m_kind.group(2) if m_kind else ""
+
+    # Playlist or Album via Spotify Embed __NEXT_DATA__ (No API Key Required)
+    if kind in ("playlist", "album") and sp_id:
+        try:
+            emb_url = f"https://open.spotify.com/embed/{kind}/{sp_id}"
+            r_emb = requests.get(emb_url, headers=BROWSER_HEADERS, timeout=12)
+            if r_emb.status_code == 200:
+                m_nd = re.search(
+                    r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
+                    r_emb.text,
+                    re.DOTALL | re.IGNORECASE,
+                )
+                if m_nd:
+                    nd = json.loads(m_nd.group(1))
+                    entity = (
+                        nd.get("props", {})
+                        .get("pageProps", {})
+                        .get("state", {})
+                        .get("data", {})
+                        .get("entity", {})
+                    )
+                    col_title = (entity.get("name") or entity.get("title") or f"Spotify {kind.title()}").strip()
+                    track_list = entity.get("trackList") or []
+                    tracks = []
+                    for tr in track_list[:25]:
+                        if not isinstance(tr, dict):
+                            continue
+                        t_name = (tr.get("title") or "").strip()
+                        t_artist = (tr.get("subtitle") or "").strip()
+                        dur_ms = int(tr.get("duration") or 0)
+                        if t_name:
+                            tracks.append(
+                                {
+                                    "title": t_name,
+                                    "artist": t_artist,
+                                    "duration": format_duration_str(dur_ms // 1000) if dur_ms > 0 else "",
+                                }
+                            )
+                    if tracks:
+                        return {"type": "collection", "kind": kind, "title": col_title, "tracks": tracks}
+        except Exception as e:
+            print(f"[Spotify Embed Parse Error]: {e}")
+
+    # Single Track (oEmbed + OpenGraph Metadata)
+    title = ""
+    artist = ""
+    thumb = ""
+    try:
+        r_oe = requests.get("https://open.spotify.com/oembed", params={"url": final_url}, headers=BROWSER_HEADERS, timeout=8)
+        if r_oe.status_code == 200:
+            oe = r_oe.json()
+            title = (oe.get("title") or "").strip()
+            thumb = (oe.get("thumbnail_url") or "").strip()
+    except Exception:
+        pass
+
+    if page_html:
+        if not title:
+            m_t = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', page_html, re.IGNORECASE)
+            if m_t:
+                title = html.unescape(m_t.group(1)).strip()
+        m_mus = re.search(r'<meta[^>]+name=["\']music:musician_description["\'][^>]+content=["\']([^"\']+)["\']', page_html, re.IGNORECASE)
+        if m_mus:
+            artist = html.unescape(m_mus.group(1)).strip()
+        if not artist:
+            m_desc = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', page_html, re.IGNORECASE)
+            if m_desc:
+                desc = html.unescape(m_desc.group(1)).strip()
+                # e.g. "Listen to Song on Spotify. Artist · Song · 2024." or "Artist · Song · 2024"
+                desc_clean = re.sub(r"^Listen to .*? on Spotify\.\s*", "", desc, flags=re.IGNORECASE)
+                parts_d = [p.strip() for p in re.split(r"[·•|]", desc_clean) if p.strip()]
+                if parts_d:
+                    artist = parts_d[0]
+        if not title:
+            m_ht = re.search(r"<title>(.*?)</title>", page_html, re.IGNORECASE | re.DOTALL)
+            if m_ht:
+                raw_t = html.unescape(m_ht.group(1)).strip()
+                raw_t = re.sub(r"\s*\|\s*Spotify\s*$", "", raw_t, flags=re.IGNORECASE)
+                m_by = re.match(r"^(.*?)\s*-\s*song(?: and lyrics)? by\s+(.*)$", raw_t, flags=re.IGNORECASE)
+                if m_by:
+                    title = m_by.group(1).strip()
+                    if not artist:
+                        artist = m_by.group(2).strip()
+                else:
+                    title = raw_t
+
+    if not title:
+        return None
+
+    search_q = f"{artist} - {title}" if artist and artist.lower() not in title.lower() else title
+    yt_items = _search_youtube_sync(search_q, max_results=3)
+    return {
+        "type": "track",
+        "title": title,
+        "artist": artist,
+        "query": search_q,
+        "thumb": thumb,
+        "yt_results": yt_items,
+    }
+
+
+def render_spotify_collection_page(col_id: str, page: int = 0) -> tuple[str, InlineKeyboardMarkup] | tuple[None, None]:
+    col = spotify_collections.get(col_id)
+    if not col:
+        return None, None
+    tracks = col["tracks"]
+    per_page = 8
+    total_pages = max(1, (len(tracks) + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    chunk = tracks[start : start + per_page]
+
+    lines = [
+        f"🎧 <b>Spotify {col['kind'].title()}:</b> {html.escape(col['title'][:80])}",
+        f"📄 စာမျက်နှာ {page + 1}/{total_pages} (စုစုပေါင်း {len(tracks)} ပုဒ်)\n",
+    ]
+    buttons = []
+    for offset, tr in enumerate(chunk):
+        idx = start + offset
+        dur_p = f" [{tr['duration']}]" if tr["duration"] else ""
+        art_p = f" • {html.escape(tr['artist'][:25])}" if tr["artist"] else ""
+        lines.append(f"<b>{idx + 1}.</b> {html.escape(tr['title'][:60])}{dur_p}{art_p}")
+        btn_lbl = f"{idx + 1}. {tr['title'][:36]}{'…' if len(tr['title']) > 36 else ''}{dur_p}"
+        buttons.append([InlineKeyboardButton(text=btn_lbl, callback_data=f"sp_pick|{col_id}|{idx}")])
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="◀️ ရှေ့", callback_data=f"sp_page|{col_id}|{page - 1}"))
+    if page < total_pages - 1:
+        nav.append(InlineKeyboardButton(text="နောက် ▶️", callback_data=f"sp_page|{col_id}|{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg")])
+    lines.append("\n👇 ဒေါင်းချင်တဲ့ သီချင်းကို နှိပ်ရွေးပါ:")
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+async def handle_spotify_url(message: Message, url: str):
+    global spotify_hits
+    spotify_hits += 1
+    status_msg = await message.reply("🎧 Spotify Link ကို ဖတ်ပြီး သီချင်းရှာနေပါတယ်...")
+
+    async with extract_semaphore:
+        sp_data = await asyncio.to_thread(_resolve_spotify_sync, url)
+
+    if not sp_data:
+        await safe_edit_text(
+            "❌ Spotify Link မှ သီချင်းအချက်အလက် ဖတ်မရပါ။ သီချင်းနာမည်ကို တိုက်ရိုက်ရိုက်ရှာပေးပါ။",
+            message.chat.id,
+            status_msg.message_id,
+        )
+        return
+
+    if sp_data["type"] == "collection":
+        if len(spotify_collections) >= 150:
+            spotify_collections.pop(next(iter(spotify_collections)), None)
+        col_id = uuid.uuid4().hex[:8]
+        spotify_collections[col_id] = sp_data
+        text_out, markup = render_spotify_collection_page(col_id, 0)
+        await safe_edit_text(
+            text_out,
+            message.chat.id,
+            status_msg.message_id,
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    yt_results = sp_data.get("yt_results") or []
+    if not yt_results:
+        await safe_edit_text(
+            f"❌ <b>{html.escape(sp_data['query'][:80])}</b> ကို YouTube မှာ ရှာမတွေ့ပါ။",
+            message.chat.id,
+            status_msg.message_id,
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    top = yt_results[0]
+    display_title = f"{sp_data['artist']} - {sp_data['title']}" if sp_data["artist"] else sp_data["title"]
+    link_id = store_user_link(top["url"], title=display_title)
+    dur_part = f" [{top['duration']}]" if top.get("duration") else ""
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⚡ M4A (အမြန်ဆုံး • မူရင်းအသံ)", callback_data=f"dl|mp3|m4a|{link_id}")],
+            [
+                InlineKeyboardButton(text="🎧 MP3 320 kbps", callback_data=f"dl|mp3|320|{link_id}"),
+                InlineKeyboardButton(text="🎵 MP3 192 kbps", callback_data=f"dl|mp3|192|{link_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="🎬 Video (MP4)", callback_data=f"menu|video|{link_id}"),
+                InlineKeyboardButton(text="🖼 Thumbnail", callback_data=f"dl|photo|best|{link_id}"),
+            ],
+        ]
+    )
+    await safe_edit_text(
+        f"🎧 <b>Spotify Track တွေ့ပါပြီ!</b>\n\n"
+        f"🎵 <b>{html.escape(display_title[:100])}</b>{dur_part}\n"
+        f"👇 ဒေါင်းချင်တဲ့ Format ကို နှိပ်ရွေးပါ:",
+        message.chat.id,
+        status_msg.message_id,
+        reply_markup=kb,
+        parse_mode=ParseMode.HTML,
+    )
+
+
+# ================= YouTube Playlist Selector =================
+def _extract_youtube_playlist_sync(url: str, max_items: int = 25) -> dict | None:
+    pl_id = extract_youtube_playlist_id(url)
+    target_url = f"https://www.youtube.com/playlist?list={pl_id}" if pl_id else url
+    yt_proxy, _ = get_youtube_proxy(auto_start=True)
+    attempts = [yt_proxy, None] if yt_proxy else [None]
+
+    for proxy in attempts:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "extract_flat": "in_playlist",
+            "noplaylist": False,
+            "playlistend": max_items,
+            "socket_timeout": 15,
+        }
+        if proxy:
+            opts["proxy"] = proxy
+        else:
+            opts["source_address"] = "0.0.0.0"
+
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(target_url, download=False)
+                if not info:
+                    continue
+                entries = (info or {}).get("entries") or []
+                items = []
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    vid_id = entry.get("id")
+                    e_url = entry.get("url") or ""
+                    if vid_id and len(str(vid_id)) == 11:
+                        item_url = f"https://www.youtube.com/watch?v={vid_id}"
+                    elif e_url.startswith(("http://", "https://")):
+                        item_url = e_url
+                    else:
+                        continue
+                    t = (entry.get("title") or "Untitled").strip()
+                    if t in ("[Deleted video]", "[Private video]"):
+                        continue
+                    items.append(
+                        {
+                            "url": item_url,
+                            "title": t,
+                            "duration": format_duration_str(entry.get("duration")),
+                        }
+                    )
+                if items:
+                    return {
+                        "title": (info.get("title") or "YouTube Playlist").strip()[:90],
+                        "entries": items,
+                    }
+        except Exception as e:
+            print(f"[YT Playlist Extract Error proxy={bool(proxy)}]: {e}")
+        finally:
+            free_memory()
+    return None
+
+
+def render_playlist_page(pl_key: str, page: int = 0) -> tuple[str, InlineKeyboardMarkup] | tuple[None, None]:
+    pl = user_playlists.get(pl_key)
+    if not pl:
+        return None, None
+    entries = pl["entries"]
+    per_page = 8
+    total_pages = max(1, (len(entries) + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    chunk = entries[start : start + per_page]
+
+    lines = [
+        f"📋 <b>YouTube Playlist:</b> {html.escape(pl['title'])}",
+        f"📄 စာမျက်နှာ {page + 1}/{total_pages} (ထိပ်ဆုံး {len(entries)} ပုဒ်)\n",
+    ]
+    buttons = []
+    for offset, item in enumerate(chunk):
+        idx = start + offset
+        dur_p = f" [{item['duration']}]" if item["duration"] else ""
+        lines.append(f"<b>{idx + 1}.</b> {html.escape(item['title'][:65])}{dur_p}")
+        btn_lbl = f"{idx + 1}. {item['title'][:36]}{'…' if len(item['title']) > 36 else ''}{dur_p}"
+        buttons.append([InlineKeyboardButton(text=btn_lbl, callback_data=f"pl_pick|{pl_key}|{idx}")])
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="◀️ ရှေ့", callback_data=f"pl_page|{pl_key}|{page - 1}"))
+    if page < total_pages - 1:
+        nav.append(InlineKeyboardButton(text="နောက် ▶️", callback_data=f"pl_page|{pl_key}|{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg")])
+    lines.append("\n👇 ဒေါင်းချင်တဲ့ အပုဒ်ကို နှိပ်ရွေးပါ:")
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+async def open_youtube_playlist_view(chat_id: int, msg_id: int, url: str):
+    await safe_edit_text("📋 YouTube Playlist ထဲက သီချင်းစာရင်း ဆွဲယူနေပါတယ်...", chat_id, msg_id)
+    async with extract_semaphore:
+        pl_data = await asyncio.to_thread(_extract_youtube_playlist_sync, url, 25)
+
+    if not pl_data or not pl_data.get("entries"):
+        await safe_edit_text(
+            "❌ Playlist ဖတ်မရပါ (Private Playlist ဖြစ်နေနိုင်ပါတယ်)။",
+            chat_id,
+            msg_id,
+        )
+        return
+
+    if len(user_playlists) >= 150:
+        user_playlists.pop(next(iter(user_playlists)), None)
+    pl_key = uuid.uuid4().hex[:8]
+    user_playlists[pl_key] = pl_data
+    text_out, markup = render_playlist_page(pl_key, 0)
+    await safe_edit_text(text_out, chat_id, msg_id, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+
+# ================= Media Tools (FFmpeg Converter / Effects / Trim / Shazam) =================
+def build_media_tools_menu(media_id: str, kind: str) -> InlineKeyboardMarkup:
+    rows = []
+    if kind in ("video", "video_note"):
+        top_row = [InlineKeyboardButton(text="🎵 MP3 ထုတ်မယ်", callback_data=f"mt|mp3|{media_id}")]
+        if kind == "video":
+            top_row.append(InlineKeyboardButton(text="⭕ Video Note (အဝိုင်း)", callback_data=f"mt|vnote|{media_id}"))
+        rows.append(top_row)
+    rows.append([InlineKeyboardButton(text="✂️ အပိုင်းဖြတ်မယ် (Trim / Ringtone)", callback_data=f"mt|trim|{media_id}")])
+    rows.append(
+        [
+            InlineKeyboardButton(text="🌙 Slowed + Reverb", callback_data=f"mt|slowed|{media_id}"),
+            InlineKeyboardButton(text="🔊 Bass Boost", callback_data=f"mt|bass|{media_id}"),
+        ]
+    )
+    rows.append([InlineKeyboardButton(text="🎧 ဘာသီချင်းလဲ? (Shazam)", callback_data=f"mt|shazam|{media_id}")])
+    rows.append([InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _run_ffmpeg_sync(cmd: list[str], timeout: int = 120) -> tuple[bool, str]:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if res.returncode == 0:
+            return True, ""
+        return False, (res.stderr or res.stdout or "FFmpeg error").strip()[-300:]
+    except Exception as e:
+        return False, str(e)[:250]
+
+
+async def _recognize_shazam_clip(clip_path: str) -> dict | None:
+    if not HAS_SHAZAMIO:
+        return None
+    from shazamio import Shazam
+
+    shazam = Shazam()
+    if hasattr(shazam, "recognize"):
+        return await shazam.recognize(clip_path)
+    return await shazam.recognize_song(clip_path)
+
+
+async def run_media_tool_job(
+    chat_id: int,
+    user_id: int,
+    msg_id: int,
+    media_id: str,
+    action: str,
+    trim_range: tuple[float, float] | None = None,
+):
+    global media_tools_hits
+    item = user_media_items.get(media_id)
+    if not item:
+        await safe_edit_text("⚠️ ဖိုင်သက်တမ်းကုန်သွားပါပြီ။ ဖိုင်ကို ပြန်ပို့ပေးပါ။", chat_id, msg_id)
+        return
+
+    if not shutil.which("ffmpeg"):
+        await safe_edit_text("❌ Server မှာ FFmpeg မရှိလို့ Media Tool သုံးမရပါ။", chat_id, msg_id)
+        return
+
+    if action == "shazam" and not HAS_SHAZAMIO:
+        hint = (
+            "\n\n🛠 Owner Fix:\n<code>/opt/mm-video-saver/venv/bin/pip install shazamio && systemctl restart mmbot</code>"
+            if user_id in OWNER_IDS
+            else ""
+        )
+        await safe_edit_text(
+            f"❌ Shazam စနစ်အတွက် <code>shazamio</code> မသွင်းရသေးပါ။{hint}",
+            chat_id,
+            msg_id,
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    allowed, used_today, limit_val = check_daily_limit(user_id)
+    if not allowed:
+        await safe_edit_text(
+            f"⚠️ ယနေ့အတွက် အသုံးပြုခွင့် ({used_today}/{limit_val}) ပြည့်သွားပါပြီ။ မနက်ဖြန်မှ ပြန်သုံးပေးပါ။",
+            chat_id,
+            msg_id,
+        )
+        return
+
+    prefix = f"mt_{chat_id}_{uuid.uuid4().hex[:6]}_"
+    in_path = os.path.join(DOWNLOAD_DIR, f"{prefix}in.bin")
+    out_path = ""
+
+    async with media_tools_semaphore:
+        try:
+            await safe_edit_text("⏳ ဖိုင်ကို Server မှ ဆွဲယူနေပါတယ်...", chat_id, msg_id)
+            tg_file = await bot.get_file(item["file_id"])
+            await bot.download_file(tg_file.file_path, destination=in_path)
+
+            base_title = (item.get("title") or "Media")[:60]
+            kind = item.get("kind", "audio")
+
+            if action == "mp3":
+                await safe_edit_text("🎵 MP3 အသံသီးသန့် ခွဲထုတ်နေပါတယ်...", chat_id, msg_id)
+                out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}out.mp3")
+                ok, err = await asyncio.to_thread(
+                    _run_ffmpeg_sync,
+                    ["ffmpeg", "-y", "-i", in_path, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-threads", "1", out_path],
+                )
+                if not ok or not os.path.exists(out_path):
+                    raise RuntimeError(err or "MP3 conversion failed")
+                await bot.send_audio(
+                    chat_id,
+                    audio=FSInputFile(out_path),
+                    title=base_title,
+                    caption=f"🎵 {base_title} (MP3 Extracted){bot_signature()}",
+                )
+
+            elif action == "vnote":
+                await safe_edit_text("⭕ Video Note (အဝိုင်းဗီဒီယို) ပြောင်းနေပါတယ်...", chat_id, msg_id)
+                out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}vnote.mp4")
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    in_path,
+                    "-t",
+                    "60",
+                    "-vf",
+                    "crop='min(iw,ih)':'min(iw,ih)',scale=384:384",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "26",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "96k",
+                    "-movflags",
+                    "+faststart",
+                    "-threads",
+                    "1",
+                    out_path,
+                ]
+                ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd, 150)
+                if not ok or not os.path.exists(out_path):
+                    raise RuntimeError(err or "Video Note conversion failed")
+                dur_val = min(int(item.get("duration") or 0), 60) or None
+                await bot.send_video_note(chat_id, video_note=FSInputFile(out_path), duration=dur_val, length=384)
+
+            elif action == "slowed":
+                await safe_edit_text("🌙 Slowed + Reverb Effect ထည့်နေပါတယ်...", chat_id, msg_id)
+                out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}slowed.mp3")
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    in_path,
+                    "-vn",
+                    "-af",
+                    "asetrate=44100*0.86,aresample=44100,aecho=0.8:0.88:60:0.4",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "192k",
+                    "-threads",
+                    "1",
+                    out_path,
+                ]
+                ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd)
+                if not ok or not os.path.exists(out_path):
+                    raise RuntimeError(err or "Slowed + Reverb failed")
+                await bot.send_audio(
+                    chat_id,
+                    audio=FSInputFile(out_path),
+                    title=f"{base_title} (Slowed + Reverb)"[:64],
+                    caption=f"🌙 {base_title} (Slowed + Reverb){bot_signature()}",
+                )
+
+            elif action == "bass":
+                await safe_edit_text("🔊 Bass Boost Effect ထည့်နေပါတယ်...", chat_id, msg_id)
+                out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}bass.mp3")
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    in_path,
+                    "-vn",
+                    "-af",
+                    "bass=g=8:f=110:w=0.6,dynaudnorm=f=150:g=15",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "192k",
+                    "-threads",
+                    "1",
+                    out_path,
+                ]
+                ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd)
+                if not ok or not os.path.exists(out_path):
+                    raise RuntimeError(err or "Bass Boost failed")
+                await bot.send_audio(
+                    chat_id,
+                    audio=FSInputFile(out_path),
+                    title=f"{base_title} (Bass Boosted)"[:64],
+                    caption=f"🔊 {base_title} (Bass Boosted){bot_signature()}",
+                )
+
+            elif action == "trim" and trim_range:
+                start_s, end_s = trim_range
+                clip_len = end_s - start_s
+                if clip_len > 600:
+                    await safe_edit_text("⚠️ တစ်ကြိမ်လျှင် ၁၀ မိနစ် (600s) အတွင်းသာ ဖြတ်နိုင်ပါတယ်။", chat_id, msg_id)
+                    return
+                tag = f"{format_duration_str(start_s) or '00:00'}-{format_duration_str(end_s) or '00:00'}"
+                await safe_edit_text(f"✂️ {tag} အပိုင်းကို ဖြတ်ထုတ်နေပါတယ်...", chat_id, msg_id)
+
+                if kind in ("video", "video_note"):
+                    out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}trim.mp4")
+                    cmd = [
+                        "ffmpeg",
+                        "-y",
+                        "-ss",
+                        f"{start_s:.2f}",
+                        "-i",
+                        in_path,
+                        "-t",
+                        f"{clip_len:.2f}",
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "veryfast",
+                        "-crf",
+                        "24",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "128k",
+                        "-movflags",
+                        "+faststart",
+                        "-threads",
+                        "1",
+                        out_path,
+                    ]
+                    ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd, 150)
+                    if not ok or not os.path.exists(out_path):
+                        raise RuntimeError(err or "Video trim failed")
+                    await bot.send_video(
+                        chat_id,
+                        video=FSInputFile(out_path),
+                        caption=f"✂️ {base_title} ({tag}){bot_signature()}",
+                        supports_streaming=True,
+                    )
+                else:
+                    out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}trim.mp3")
+                    cmd = [
+                        "ffmpeg",
+                        "-y",
+                        "-ss",
+                        f"{start_s:.2f}",
+                        "-i",
+                        in_path,
+                        "-t",
+                        f"{clip_len:.2f}",
+                        "-vn",
+                        "-c:a",
+                        "libmp3lame",
+                        "-b:a",
+                        "192k",
+                        "-threads",
+                        "1",
+                        out_path,
+                    ]
+                    ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd)
+                    if not ok or not os.path.exists(out_path):
+                        raise RuntimeError(err or "Audio trim failed")
+                    await bot.send_audio(
+                        chat_id,
+                        audio=FSInputFile(out_path),
+                        title=f"{base_title} ({tag})"[:64],
+                        caption=f"✂️ {base_title} ({tag}){bot_signature()}",
+                    )
+
+            elif action == "shazam":
+                await safe_edit_text("🎧 သီချင်းအသံကို Shazam နဲ့ စစ်ဆေးဖော်ထုတ်နေပါတယ်...", chat_id, msg_id)
+                clip_path = os.path.join(DOWNLOAD_DIR, f"{prefix}clip.mp3")
+                dur_hint = int(item.get("duration") or 0)
+                ss_offset = "5" if dur_hint >= 20 else "0"
+                ok, err = await asyncio.to_thread(
+                    _run_ffmpeg_sync,
+                    ["ffmpeg", "-y", "-ss", ss_offset, "-i", in_path, "-t", "12", "-vn", "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k", "-threads", "1", clip_path],
+                    40,
+                )
+                if not ok or not os.path.exists(clip_path):
+                    raise RuntimeError(err or "Audio clip extract failed")
+
+                res = await asyncio.wait_for(_recognize_shazam_clip(clip_path), timeout=25)
+                track = (res or {}).get("track") if isinstance(res, dict) else None
+                if not track or not track.get("title"):
+                    await safe_edit_text(
+                        "❌ ဒီအသံထဲက သီချင်းကို Shazam မှာ ရှာမတွေ့ပါ (အသံတိုးလွန်းတာ သို့မဟုတ် စကားပြောသံရောနေတာ ဖြစ်နိုင်ပါတယ်)။",
+                        chat_id,
+                        msg_id,
+                    )
+                    return
+
+                s_title = (track.get("title") or "Unknown").strip()
+                s_artist = (track.get("subtitle") or "Unknown").strip()
+                s_genre = ((track.get("genres") or {}).get("primary") or "").strip()
+                search_q = f"{s_artist} - {s_title}"
+
+                yt_matches = await asyncio.to_thread(_search_youtube_sync, search_q, 2)
+                kb = None
+                if yt_matches:
+                    lid = store_user_link(yt_matches[0]["url"], title=search_q)
+                    kb = InlineKeyboardMarkup(
+                        inline_keyboard=[
+                            [InlineKeyboardButton(text="⚡ M4A တန်းဒေါင်းမယ်", callback_data=f"dl|mp3|m4a|{lid}")],
+                            [
+                                InlineKeyboardButton(text="🎧 MP3 320 kbps", callback_data=f"dl|mp3|320|{lid}"),
+                                InlineKeyboardButton(text="🎬 Video (MP4)", callback_data=f"menu|video|{lid}"),
+                            ],
+                        ]
+                    )
+
+                genre_line = f"\n🎼 Genre: {html.escape(s_genre)}" if s_genre else ""
+                result_txt = (
+                    f"🎧 <b>Shazam သီချင်းတွေ့ပါပြီ!</b>\n\n"
+                    f"🎵 သီချင်း: <b>{html.escape(s_title)}</b>\n"
+                    f"👤 အဆိုတော်: <b>{html.escape(s_artist)}</b>{genre_line}\n\n"
+                    f"👇 အောက်ကခလုတ်နှိပ်ပြီး သီချင်းအပြည့် တန်းဒေါင်းနိုင်ပါတယ်:"
+                )
+                media_tools_hits += 1
+                record_download_stat(user_id)
+                await safe_edit_text(result_txt, chat_id, msg_id, reply_markup=kb, parse_mode=ParseMode.HTML)
+                return
+
+            media_tools_hits += 1
+            record_download_stat(user_id)
+            try:
+                await bot.delete_message(chat_id, msg_id)
+            except Exception:
+                pass
+
+        except Exception as e:
+            print(f"[Media Tool {action} Error]: {e}")
+            err_txt = "❌ ဖိုင်ပြောင်းရာတွင် အမှားဖြစ်သွားပါတယ်။ ဖိုင်ပြန်ပို့ပြီး စမ်းကြည့်ပါ။"
+            if user_id in OWNER_IDS:
+                err_txt += f"\n\n🛠 Owner Debug:\n{str(e)[:250]}"
+            await safe_edit_text(err_txt, chat_id, msg_id)
+        finally:
+            cleanup_temp_files(prefix)
+            free_memory()
+
+
 # ================= Force Sub & Keyboards =================
 async def is_user_allowed(user) -> bool:
     user_id = user.id
@@ -1406,16 +2426,17 @@ def build_share_markup() -> InlineKeyboardMarkup | None:
     )
 
 
-def build_main_menu(link_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🎬 Video (MP4)", callback_data=f"menu|video|{link_id}"),
-                InlineKeyboardButton(text="🎵 Music (Audio)", callback_data=f"menu|mp3|{link_id}"),
-            ],
-            [InlineKeyboardButton(text="🖼 Photo / Thumbnail", callback_data=f"dl|photo|best|{link_id}")],
-        ]
-    )
+def build_main_menu(link_id: str, has_playlist: bool = False) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton(text="🎬 Video (MP4)", callback_data=f"menu|video|{link_id}"),
+            InlineKeyboardButton(text="🎵 Music (Audio)", callback_data=f"menu|mp3|{link_id}"),
+        ],
+        [InlineKeyboardButton(text="🖼 Photo / Thumbnail", callback_data=f"dl|photo|best|{link_id}")],
+    ]
+    if has_playlist:
+        rows.append([InlineKeyboardButton(text="📋 Playlist အားလုံးကြည့်မယ်", callback_data=f"pl_open|{link_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_video_quality_menu(link_id: str) -> InlineKeyboardMarkup:
@@ -2040,6 +3061,216 @@ async def send_my_id(message: Message):
     )
 
 
+@dp.message(Command("cancel"))
+async def handle_cancel_cmd(message: Message):
+    if not message.from_user:
+        return
+    if pending_trim_sessions.pop(message.from_user.id, None):
+        await message.reply("✅ အပိုင်းဖြတ်ခြင်း (Trim) ကို ဖျက်သိမ်းလိုက်ပါပြီ။")
+    else:
+        await message.reply("ℹ️ လက်ရှိ လုပ်ဆောင်နေတဲ့ Trim Session မရှိပါ။")
+
+
+@dp.message(Command("invite"))
+async def handle_invite_cmd(message: Message):
+    if not message.from_user:
+        return
+    if is_user_banned(message.from_user.id):
+        return
+    if message.chat.type == "private" and not await is_user_allowed(message.from_user):
+        await send_force_sub_prompt(message.chat.id)
+        return
+
+    uid = message.from_user.id
+    bot_uname = BOT_USERNAME
+    if not bot_uname:
+        try:
+            bot_uname = (await bot.get_me()).username or ""
+        except Exception:
+            bot_uname = ""
+
+    with users_lock:
+        prof = user_profiles.get(uid) or {}
+        ref_count = int(prof.get("referrals") or 0)
+        dl_cnt = int(prof.get("downloads") or 0)
+
+    ref_link = f"https://t.me/{bot_uname}?start=ref_{uid}" if bot_uname else ""
+    share_txt = quote("TikTok, YouTube, Spotify, FB, IG ဗီဒီယိုနဲ့ သီချင်းတွေကို 2GB အထိ Free ဒေါင်းလို့ရတဲ့ Bot လေး 🔥")
+    share_url = f"https://t.me/share/url?url={quote(ref_link)}&text={share_txt}" if ref_link else ""
+
+    kb = (
+        InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📤 သူငယ်ချင်းများကို ဖိတ်ခေါ်ရန်", url=share_url)],
+            ]
+        )
+        if share_url
+        else None
+    )
+
+    await message.reply(
+        f"🎁 <b>သူငယ်ချင်း ဖိတ်ခေါ်ရန် (Referral System)</b>\n\n"
+        f"• သင့်ဖိတ်ခေါ်ပြီး အရေအတွက်: <b>{ref_count} ဦး</b>\n"
+        f"• သင့်စုစုပေါင်း ဒေါင်းလုဒ်: <b>{dl_cnt} ကြိမ်</b>\n\n"
+        f"🔗 <b>သင့်ကိုယ်ပိုင် Invite Link:</b>\n<code>{ref_link}</code>\n\n"
+        f"👉 သူငယ်ချင်းတစ်ယောက် ဒီ Link ကနေ Bot ဝင်သုံးတိုင်း သင့်အမှတ် ၁ မှတ် တိုးပြီး <code>/top</code> စာရင်းမှာ တက်လာပါမယ်!",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+@dp.message(Command("top"))
+async def handle_top_cmd(message: Message):
+    if not message.from_user:
+        return
+    if is_user_banned(message.from_user.id):
+        return
+
+    with users_lock:
+        snap = list(user_profiles.items())
+        my_prof = user_profiles.get(message.from_user.id) or {}
+
+    top_refs = sorted(
+        [(uid, p) for uid, p in snap if int(p.get("referrals") or 0) > 0],
+        key=lambda x: (-int(x[1].get("referrals") or 0), -int(x[1].get("downloads") or 0)),
+    )[:10]
+    top_dls = sorted(
+        [(uid, p) for uid, p in snap if int(p.get("downloads") or 0) > 0],
+        key=lambda x: -int(x[1].get("downloads") or 0),
+    )[:5]
+
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = ["🏆 <b>Top Leaderboard</b>\n"]
+
+    lines.append("👥 <b>အဖိတ်ခေါ်အများဆုံး (Top Inviters):</b>")
+    if top_refs:
+        for i, (uid, p) in enumerate(top_refs, start=1):
+            badge = medals.get(i, f"{i}.")
+            name = html.escape((p.get("first_name") or "User")[:24])
+            lines.append(f"{badge} <b>{name}</b> — {int(p.get('referrals') or 0)} ဦး")
+    else:
+        lines.append("• ဖိတ်ခေါ်သူ မရှိသေးပါ (<code>/invite</code> နဲ့ ပထမဆုံး ဖြစ်အောင် စဖိတ်လိုက်ပါ!)")
+
+    lines.append("\n⚡ <b>အသုံးအများဆုံး (Top Downloaders):</b>")
+    if top_dls:
+        for i, (uid, p) in enumerate(top_dls, start=1):
+            badge = medals.get(i, f"{i}.")
+            name = html.escape((p.get("first_name") or "User")[:24])
+            lines.append(f"{badge} <b>{name}</b> — {int(p.get('downloads') or 0)} ကြိမ်")
+    else:
+        lines.append("• ဒေါင်းလုဒ်မှတ်တမ်း မရှိသေးပါ")
+
+    lines.append(
+        f"\n👤 <b>သင့်မှတ်တမ်း:</b> ဖိတ်ပြီး {int(my_prof.get('referrals') or 0)} ဦး | ဒေါင်းပြီး {int(my_prof.get('downloads') or 0)} ကြိမ်"
+    )
+    await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+@dp.message(Command("ban"))
+async def handle_ban_cmd(message: Message):
+    if not message.from_user or message.from_user.id not in OWNER_IDS:
+        return
+
+    parts = (message.text or "").split(None, 2)
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        await message.reply(
+            "🚫 <b>User ပိတ်ရန် (/ban)</b>\n\n"
+            "• အသုံးပြုနည်း: <code>/ban USER_ID [အကြောင်းရင်း]</code>\n"
+            "• ပိတ်ထားသူစာရင်းကြည့်ရန်: <code>/banned</code>\n"
+            "• ပြန်ဖွင့်ရန်: <code>/unban USER_ID</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    target_id = int(parts[1].strip())
+    if target_id in OWNER_IDS:
+        await message.reply("⚠️ Owner အကောင့်ကို Ban လုပ်လို့ မရပါ။")
+        return
+
+    reason = parts[2].strip()[:120] if len(parts) > 2 else "Spam / Abuse"
+    with users_lock:
+        banned_users[target_id] = reason
+        snap = {str(k): v for k, v in banned_users.items()}
+        lim = daily_download_limit
+    asyncio.create_task(asyncio.to_thread(_save_security_firestore_sync, snap, lim))
+
+    await message.reply(
+        f"🚫 User <code>{target_id}</code> ကို Ban လိုက်ပါပြီ!\n• အကြောင်းရင်း: {html.escape(reason)}",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@dp.message(Command("unban"))
+async def handle_unban_cmd(message: Message):
+    if not message.from_user or message.from_user.id not in OWNER_IDS:
+        return
+
+    parts = (message.text or "").split(None, 1)
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        await message.reply("🔓 ပြန်ဖွင့်နည်း: <code>/unban USER_ID</code>", parse_mode=ParseMode.HTML)
+        return
+
+    target_id = int(parts[1].strip())
+    with users_lock:
+        existed = banned_users.pop(target_id, None) is not None
+        snap = {str(k): v for k, v in banned_users.items()}
+        lim = daily_download_limit
+    if not existed:
+        await message.reply(f"ℹ️ User <code>{target_id}</code> က Ban စာရင်းထဲမှာ မရှိပါ။", parse_mode=ParseMode.HTML)
+        return
+
+    asyncio.create_task(asyncio.to_thread(_save_security_firestore_sync, snap, lim))
+    await message.reply(f"✅ User <code>{target_id}</code> ကို Ban ပြန်ဖြုတ်ပေးလိုက်ပါပြီ!", parse_mode=ParseMode.HTML)
+
+
+@dp.message(Command("banned"))
+async def handle_banned_list_cmd(message: Message):
+    if not message.from_user or message.from_user.id not in OWNER_IDS:
+        return
+    with users_lock:
+        items = list(banned_users.items())
+    if not items:
+        await message.reply("✅ လက်ရှိ Ban ထားတဲ့ User မရှိပါ။")
+        return
+    lines = [f"🚫 <b>Ban ထားသူများ ({len(items)} ဦး):</b>\n"]
+    for uid, reason in items[:50]:
+        lines.append(f"• <code>{uid}</code> — {html.escape(reason)}")
+    await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+@dp.message(Command("setlimit"))
+async def handle_setlimit_cmd(message: Message):
+    global daily_download_limit
+    if not message.from_user or message.from_user.id not in OWNER_IDS:
+        return
+
+    parts = (message.text or "").split(None, 1)
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        cur_txt = "Unlimited (ကန့်သတ်ချက်မရှိ)" if daily_download_limit == 0 else f"{daily_download_limit} ကြိမ်/နေ့"
+        await message.reply(
+            f"🛡 <b>Daily Download Limit:</b> {cur_txt}\n\n"
+            f"• ကန့်သတ်ရန်: <code>/setlimit 30</code> (တစ်နေ့ ၃၀ ကြိမ်)\n"
+            f"• ပြန်ဖြုတ်ရန်: <code>/setlimit 0</code> (Unlimited)",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    new_lim = int(parts[1].strip())
+    with users_lock:
+        daily_download_limit = new_lim
+        snap = {str(k): v for k, v in banned_users.items()}
+    asyncio.create_task(asyncio.to_thread(_save_security_firestore_sync, snap, new_lim))
+
+    if new_lim == 0:
+        await message.reply("✅ Daily Download Limit ကို <b>Unlimited</b> ပြောင်းလိုက်ပါပြီ!", parse_mode=ParseMode.HTML)
+    else:
+        await message.reply(
+            f"✅ User တစ်ဦးလျှင် တစ်နေ့ <b>{new_lim} ကြိမ်</b> (Owner မပါ) ကန့်သတ်လိုက်ပါပြီ!",
+            parse_mode=ParseMode.HTML,
+        )
+
+
 @dp.message(Command("autogroup"))
 async def handle_autogroup_cmd(message: Message):
     if not message.from_user:
@@ -2139,25 +3370,41 @@ async def send_stats(message: Message):
     with cache_lock:
         ram_cache_count = len(media_cache)
 
+    sys_st = get_vps_system_stats()
+    ram_line = (
+        f"{sys_st['ram_used_mb']} MB / {sys_st['ram_total_mb']} MB (Free: {sys_st['ram_avail_mb']} MB)"
+        if sys_st["ram_total_mb"]
+        else "N/A"
+    )
+    disk_line = (
+        f"{sys_st['disk_used_gb']} GB / {sys_st['disk_total_gb']} GB ({sys_st['disk_pct']}%)"
+        if sys_st["disk_total_gb"]
+        else "N/A"
+    )
+    uptime_part = f" | Uptime: {sys_st['uptime_str']}" if sys_st["uptime_str"] else ""
+    shazam_badge = "✅" if HAS_SHAZAMIO else "❌"
+    limit_str = "Unlimited" if daily_download_limit == 0 else f"{daily_download_limit}/day"
+
     await message.reply(
-        f"📊 Bot Status (VPS Pro • All-in-One)\n"
+        f"📊 Bot Status (VPS Ultimate • All-in-One)\n"
         f"• Mode: {mode_str}\n"
+        f"• VPS RAM: {ram_line}\n"
+        f"• VPS Disk: {disk_line}{uptime_part}\n"
         f"• Workers: {active_workers_count}/{MAX_WORKERS} busy | Queue: {q_size}/{MAX_QUEUE_SIZE}\n"
-        f"• Cache Hits (1s): {cache_hits} (RAM: {ram_cache_count})\n"
-        f"• Direct CDN Hits (0MB): {direct_cdn_hits}\n"
-        f"• Group Auto-DL: {group_auto_hits} | Inline Searches: {inline_query_hits}\n"
+        f"• Cache Hits (1s): {cache_hits} (RAM: {ram_cache_count}) | Direct CDN: {direct_cdn_hits}\n"
+        f"• Group Auto-DL: {group_auto_hits} | Inline: {inline_query_hits} | Spotify: {spotify_hits} | Tools: {media_tools_hits}\n"
         f"• Database: {db_status_msg}\n"
-        f"• Users: {total_u} ဦး (Verified: {verified_u} | Blocked: {blocked_u})\n"
+        f"• Users: {total_u} ဦး (Verified: {verified_u} | Blocked: {blocked_u} | Banned: {len(banned_users)})\n"
+        f"• Security: Daily Limit = {limit_str} | Watch Alerts: {len(WATCH_IDS)} ဦး\n"
         f"• Total Downloads: {dl_count}\n"
-        f"• Watch Alerts: {len(WATCH_IDS)} ဦး\n"
         f"• yt-dlp: {ytdlp_ver}\n"
-        f"• FFmpeg: {has_ffmpeg} | gallery-dl: {has_gdl}\n"
+        f"• FFmpeg: {has_ffmpeg} | gallery-dl: {has_gdl} | Shazam: {shazam_badge}\n"
         f"• JS Runtime: {js_label}\n"
         f"• Telethon (2GB): {telethon_status_msg}\n"
         f"• WARP: {warp_status_msg}\n"
         f"• Active YT Proxy: {proxy_status}\n"
         f"• Cookies: {cookie_status}\n"
-        f"• Owner Tools: /setcookies | /update | /ytcheck | /broadcast | /autogroup"
+        f"• Owner: /setcookies | /update | /ytcheck | /broadcast | /ban | /unban | /setlimit"
     )
 
 
@@ -2342,6 +3589,12 @@ async def handle_group_auto_download(message: Message, url: str):
 @dp.inline_query()
 async def handle_inline_query(inline_query: InlineQuery):
     global inline_query_hits
+    if inline_query.from_user and is_user_banned(inline_query.from_user.id):
+        try:
+            await inline_query.answer([], cache_time=10, is_personal=True)
+        except Exception:
+            pass
+        return
     inline_query_hits += 1
 
     query = (inline_query.query or "").strip()
@@ -2552,10 +3805,24 @@ async def handle_inline_query(inline_query: InlineQuery):
 async def send_welcome(message: Message):
     if not message.from_user:
         return
+    if is_user_banned(message.from_user.id):
+        await message.reply("🚫 သင့်အကောင့်ကို Bot အသုံးပြုခွင့် ပိတ်ထားပါတယ်။")
+        return
     notify_if_watched(message.from_user, f"Bot ကို ဝင်သုံးသည် ({message.text})")
 
     cmd_parts = (message.text or "").split(None, 1)
     start_payload = cmd_parts[1].strip() if (cmd_parts and cmd_parts[0].startswith("/start") and len(cmd_parts) > 1) else ""
+
+    # Capture referral deep-link for brand-new users
+    if start_payload.startswith("ref_"):
+        ref_str = start_payload[4:].strip()
+        if ref_str.isdigit():
+            ref_uid = int(ref_str)
+            with users_lock:
+                is_brand_new = message.from_user.id not in all_users
+            if is_brand_new and ref_uid != message.from_user.id:
+                pending_referrers[message.from_user.id] = ref_uid
+        start_payload = ""
 
     if message.chat.type == "private" and not await is_user_allowed(message.from_user):
         if start_payload:
@@ -2563,17 +3830,20 @@ async def send_welcome(message: Message):
         await send_force_sub_prompt(message.chat.id)
         return
 
+    await credit_referral_if_pending(message.from_user)
+
     if start_payload and await execute_start_payload(message.chat.id, message.from_user, start_payload):
         return
 
     inline_hint = f"<code>@{BOT_USERNAME} သီချင်းနာမည်</code>" if BOT_USERNAME else "<code>@bot သီချင်းနာမည်</code>"
     welcome_text = (
         "မင်္ဂလာပါ! 🎬🎵🖼 All-in-One Downloader Bot မှ ကြိုဆိုပါတယ်။\n\n"
-        "• <b>Link ပို့ပြီးဒေါင်းရန်:</b> TikTok, Facebook, Instagram, Pinterest, X နဲ့ YouTube Link တွေကို ပို့လိုက်ပါ။\n"
-        "• <b>သီချင်းနာမည်ရိုက်ရှာရန်:</b> Link မရှိလည်း သီချင်းနာမည် (ဥပမာ— <code>လေပြေလေညင်း Richal</code>) ရိုက်ပို့ရုံနဲ့ YouTube ကနေ ရှာပြီး တန်းဒေါင်းနိုင်ပါတယ်။\n"
-        f"• <b>Inline Mode:</b> ဘယ် Chat မှာမဆို {inline_hint} လို့ ရိုက်ပြီး သီချင်းရှာပို့နိုင်ပါတယ်။\n"
-        "• <b>Group Auto-DL:</b> Bot ကို Group ထဲ ထည့်ထားရင် TikTok / IG / FB / X / Shorts Link တွေကို အလိုအလျောက် ဒေါင်းပေးပါတယ်။\n\n"
-        "<b>Video (MP4)</b>, <b>Music (M4A/MP3)</b> နဲ့ <b>Photo / Slideshow / Thumbnail</b> တွေကို 2GB အထိ Free ဒေါင်းနိုင်ပါတယ်။"
+        "• <b>Link ပို့ပြီးဒေါင်းရန်:</b> TikTok, YouTube (+ Playlist), Spotify, Facebook, Instagram, Pinterest & X Link တွေကို ပို့လိုက်ပါ။\n"
+        "• <b>သီချင်းနာမည်ရိုက်ရှာရန်:</b> Link မရှိလည်း သီချင်းနာမည် (ဥပမာ— <code>လေပြေလေညင်း Richal</code>) ရိုက်ပို့ရုံနဲ့ တန်းရှာဒေါင်းနိုင်ပါတယ်။\n"
+        "• <b>Media Tools:</b> ဗီဒီယို/သီချင်းဖိုင် Forward ပို့လိုက်ရုံနဲ့ <b>MP3 ခွဲထုတ်၊ Video Note (အဝိုင်း)၊ Trim ဖြတ်၊ Slowed+Reverb၊ Bass Boost နဲ့ Shazam</b> သုံးနိုင်ပါတယ်။\n"
+        f"• <b>Inline & Group:</b> Chat တိုင်းမှာ {inline_hint} ရိုက်ရှာနိုင်ပြီး Group ထဲထည့်ထားရင် Auto ဒေါင်းပေးပါတယ်။\n"
+        "• <b>Invite & Rank:</b> <code>/invite</code> နဲ့ သူငယ်ချင်းဖိတ်ပြီး <code>/top</code> မှာ အဆင့်ကြည့်နိုင်ပါတယ်။\n\n"
+        "<b>Video (MP4)</b>, <b>Music (M4A/MP3)</b> နဲ့ <b>Photo / Slideshow</b> တွေကို 2GB အထိ Free ဒေါင်းနိုင်ပါတယ်။"
     )
     await message.reply(
         welcome_text,
@@ -2582,9 +3852,80 @@ async def send_welcome(message: Message):
     )
 
 
+@dp.message(F.chat.type == "private", F.video | F.audio | F.voice | F.video_note)
+async def handle_media_upload(message: Message):
+    if not message.from_user:
+        return
+    if is_user_banned(message.from_user.id):
+        await message.reply("🚫 သင့်အကောင့်ကို Bot အသုံးပြုခွင့် ပိတ်ထားပါတယ်။")
+        return
+    if not await is_user_allowed(message.from_user):
+        await send_force_sub_prompt(message.chat.id)
+        return
+
+    media_obj = None
+    kind = ""
+    title = "Media"
+    duration = 0
+
+    if message.video:
+        media_obj = message.video
+        kind = "video"
+        title = (message.caption or message.video.file_name or "Video").splitlines()[0][:60]
+        duration = int(message.video.duration or 0)
+    elif message.audio:
+        media_obj = message.audio
+        kind = "audio"
+        title = (message.audio.title or message.audio.file_name or "Audio")[:60]
+        duration = int(message.audio.duration or 0)
+    elif message.voice:
+        media_obj = message.voice
+        kind = "voice"
+        title = "Voice Note"
+        duration = int(message.voice.duration or 0)
+    elif message.video_note:
+        media_obj = message.video_note
+        kind = "video_note"
+        title = "Video Note"
+        duration = int(message.video_note.duration or 0)
+
+    if not media_obj:
+        return
+
+    fsize = int(media_obj.file_size or 0)
+    if fsize > 20 * 1024 * 1024:
+        await message.reply("⚠️ Media Tools (MP3 / Video Note / Trim / Effects / Shazam) က 20MB အောက် ဖိုင်တွေအတွက်သာ အလုပ်လုပ်ပါတယ်။")
+        return
+
+    if len(user_media_items) >= 300:
+        user_media_items.pop(next(iter(user_media_items)), None)
+
+    media_id = uuid.uuid4().hex[:8]
+    user_media_items[media_id] = {
+        "file_id": media_obj.file_id,
+        "kind": kind,
+        "title": title,
+        "duration": duration,
+        "file_size": fsize,
+    }
+    notify_if_watched(message.from_user, f"Media ဖိုင်ပို့သည် ({kind}): {title}")
+
+    dur_badge = f" [{format_duration_str(duration)}]" if duration else ""
+    await message.reply(
+        f"🛠 <b>Media Tools</b> — {html.escape(title)}{dur_badge}\n\n"
+        f"👇 ဒီဖိုင်ကို ဘာပြောင်းချင်ပါသလဲ?",
+        reply_markup=build_media_tools_menu(media_id, kind),
+        parse_mode=ParseMode.HTML,
+    )
+
+
 @dp.message(F.text)
 async def handle_link_or_search(message: Message):
     if not message.from_user:
+        return
+    if is_user_banned(message.from_user.id):
+        if message.chat.type == "private":
+            await message.reply("🚫 သင့်အကောင့်ကို Bot အသုံးပြုခွင့် ပိတ်ထားပါတယ်။")
         return
     text = (message.text or "").strip()
     if not text or text.startswith("/"):
@@ -2618,9 +3959,45 @@ async def handle_link_or_search(message: Message):
         await send_force_sub_prompt(message.chat.id)
         return
 
+    # Check pending Trim session first
+    trim_sess = pending_trim_sessions.get(message.from_user.id)
+    if trim_sess and (time.time() - trim_sess.get("ts", 0) <= 300):
+        parsed_range = parse_trim_range(text)
+        if parsed_range:
+            pending_trim_sessions.pop(message.from_user.id, None)
+            status_msg = await message.reply("✂️ အပိုင်းဖြတ်ရန် ပြင်ဆင်နေပါတယ်...")
+            asyncio.create_task(
+                run_media_tool_job(
+                    message.chat.id,
+                    message.from_user.id,
+                    status_msg.message_id,
+                    trim_sess["media_id"],
+                    "trim",
+                    trim_range=parsed_range,
+                )
+            )
+            return
+        elif "-" in text and any(ch.isdigit() for ch in text) and not extract_first_url(text):
+            await message.reply(
+                "⚠️ အချိန် Format မှားနေပါတယ်။ ဥပမာ— <code>00:30-01:00</code> သို့မဟုတ် <code>15-45</code> လို့ ပို့ပေးပါ (မလုပ်တော့ရင် <code>/cancel</code>)။",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+    elif trim_sess:
+        pending_trim_sessions.pop(message.from_user.id, None)
+
     url = extract_first_url(text)
     if not url:
         await handle_youtube_search(message, text)
+        return
+
+    if is_spotify_url(url):
+        await handle_spotify_url(message, url)
+        return
+
+    if is_youtube_playlist_only_url(url):
+        status_msg = await message.reply("📋 YouTube Playlist ကို ဖွင့်နေပါတယ်...")
+        asyncio.create_task(open_youtube_playlist_view(message.chat.id, status_msg.message_id, url))
         return
 
     if is_direct_image_url(url):
@@ -2631,9 +4008,10 @@ async def handle_link_or_search(message: Message):
         return
 
     link_id = store_user_link(url)
+    has_pl = extract_youtube_playlist_id(url) is not None
     await message.reply(
         "📥 ဘယ် Format နဲ့ ဒေါင်းချင်ပါသလဲ?",
-        reply_markup=build_main_menu(link_id),
+        reply_markup=build_main_menu(link_id, has_playlist=has_pl),
     )
 
 
@@ -2642,6 +4020,9 @@ async def handle_callbacks(call: CallbackQuery):
     if not call.from_user or not call.message:
         return
     user_id = call.from_user.id
+    if is_user_banned(user_id):
+        await call.answer("🚫 သင့်အကောင့်ကို ပိတ်ထားပါတယ်။", show_alert=True)
+        return
     username = call.from_user.username
     chat_id = call.message.chat.id
     msg_id = call.message.message_id
@@ -2665,6 +4046,7 @@ async def handle_callbacks(call: CallbackQuery):
                 chat_id,
                 msg_id,
             )
+            await credit_referral_if_pending(call.from_user)
             pending_pl = pending_start_payloads.pop(user_id, None)
             if pending_pl:
                 await execute_start_payload(chat_id, call.from_user, pending_pl)
@@ -2673,6 +4055,123 @@ async def handle_callbacks(call: CallbackQuery):
         return
 
     parts = data.split("|")
+
+    # Media Tools Callback (MP3 / Video Note / Trim / Slowed+Reverb / Bass Boost / Shazam)
+    if parts[0] == "mt" and len(parts) == 3:
+        _, action, media_id = parts
+        if media_id not in user_media_items:
+            await call.answer("⚠️ ဖိုင်သက်တမ်းကုန်သွားပါပြီ။ ဖိုင်ကို ပြန်ပို့ပေးပါ။", show_alert=True)
+            return
+
+        if action == "trim":
+            await call.answer()
+            pending_trim_sessions[user_id] = {
+                "media_id": media_id,
+                "chat_id": chat_id,
+                "ts": time.time(),
+            }
+            dur = int(user_media_items[media_id].get("duration") or 0)
+            dur_hint = f" (ဖိုင်ကြာချိန်: <code>{format_duration_str(dur)}</code>)" if dur else ""
+            await safe_edit_text(
+                f"✂️ <b>အပိုင်းဖြတ်ရန် (Trim / Ringtone)</b>{dur_hint}\n\n"
+                f"ဖြတ်ချင်တဲ့ အချိန်အပိုင်းအခြားကို ရိုက်ပို့ပေးပါ—\n"
+                f"• ဥပမာ: <code>00:30-01:00</code> သို့မဟုတ် <code>15-45</code>\n\n"
+                f"မလုပ်တော့ရင် <code>/cancel</code> ရိုက်ပါ။",
+                chat_id,
+                msg_id,
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        await call.answer()
+        asyncio.create_task(run_media_tool_job(chat_id, user_id, msg_id, media_id, action))
+        return
+
+    # Spotify Playlist / Album Pagination & Track Pick
+    if parts[0] == "sp_page" and len(parts) == 3:
+        _, col_id, page_s = parts
+        page_num = int(page_s) if page_s.isdigit() else 0
+        text_out, markup = render_spotify_collection_page(col_id, page_num)
+        if not text_out:
+            await call.answer("⚠️ Playlist သက်တမ်းကုန်သွားပါပြီ။", show_alert=True)
+            return
+        await call.answer()
+        await safe_edit_text(text_out, chat_id, msg_id, reply_markup=markup, parse_mode=ParseMode.HTML)
+        return
+
+    if parts[0] == "sp_pick" and len(parts) == 3:
+        _, col_id, idx_s = parts
+        col = spotify_collections.get(col_id)
+        if not col or not idx_s.isdigit() or int(idx_s) >= len(col["tracks"]):
+            await call.answer("⚠️ သီချင်းစာရင်း သက်တမ်းကုန်သွားပါပြီ။", show_alert=True)
+            return
+        tr = col["tracks"][int(idx_s)]
+        await call.answer("🔍 သီချင်းရှာနေပါတယ်...")
+        q_str = f"{tr['artist']} - {tr['title']}" if tr.get("artist") else tr["title"]
+
+        async def _resolve_sp_track_pick():
+            await safe_edit_text(
+                f"🔍 <b>{html.escape(q_str[:80])}</b> ကို YouTube မှာ ရှာနေပါတယ်...",
+                chat_id,
+                msg_id,
+                parse_mode=ParseMode.HTML,
+            )
+            async with extract_semaphore:
+                res_list = await asyncio.to_thread(_search_youtube_sync, q_str, 2)
+            if not res_list:
+                await safe_edit_text("❌ YouTube မှာ ရှာမတွေ့ပါ။", chat_id, msg_id)
+                return
+            lid = store_user_link(res_list[0]["url"], title=q_str)
+            await safe_edit_text(
+                f"🎵 <b>{html.escape(q_str[:90])}</b>\n\n📥 ဘယ် Format နဲ့ ဒေါင်းချင်ပါသလဲ?",
+                chat_id,
+                msg_id,
+                reply_markup=build_audio_quality_menu(lid),
+                parse_mode=ParseMode.HTML,
+            )
+
+        asyncio.create_task(_resolve_sp_track_pick())
+        return
+
+    # YouTube Playlist Open, Pagination & Pick
+    if parts[0] == "pl_open" and len(parts) == 2:
+        link_id = parts[1]
+        url = user_links.get(link_id)
+        if not url:
+            await call.answer("⚠️ Link သက်တမ်းကုန်သွားပါပြီ။", show_alert=True)
+            return
+        await call.answer()
+        asyncio.create_task(open_youtube_playlist_view(chat_id, msg_id, url))
+        return
+
+    if parts[0] == "pl_page" and len(parts) == 3:
+        _, pl_key, page_s = parts
+        page_num = int(page_s) if page_s.isdigit() else 0
+        text_out, markup = render_playlist_page(pl_key, page_num)
+        if not text_out:
+            await call.answer("⚠️ Playlist သက်တမ်းကုန်သွားပါပြီ။", show_alert=True)
+            return
+        await call.answer()
+        await safe_edit_text(text_out, chat_id, msg_id, reply_markup=markup, parse_mode=ParseMode.HTML)
+        return
+
+    if parts[0] == "pl_pick" and len(parts) == 3:
+        _, pl_key, idx_s = parts
+        pl = user_playlists.get(pl_key)
+        if not pl or not idx_s.isdigit() or int(idx_s) >= len(pl["entries"]):
+            await call.answer("⚠️ Playlist သက်တမ်းကုန်သွားပါပြီ။", show_alert=True)
+            return
+        entry = pl["entries"][int(idx_s)]
+        await call.answer()
+        lid = store_user_link(entry["url"], title=entry["title"])
+        await safe_edit_text(
+            f"🎬 <b>{html.escape(entry['title'][:90])}</b>\n\n📥 ဘယ် Format နဲ့ ဒေါင်းချင်ပါသလဲ?",
+            chat_id,
+            msg_id,
+            reply_markup=build_main_menu(lid),
+            parse_mode=ParseMode.HTML,
+        )
+        return
 
     # Search Result Selection
     if parts[0] == "pick" and len(parts) == 2:
@@ -2775,6 +4274,14 @@ async def handle_callbacks(call: CallbackQuery):
             await call.answer()
             await safe_edit_text("⏳ ပုံကို ချိတ်ဆက်နေပါတယ်... ခဏစောင့်ပါ။", chat_id, msg_id)
             asyncio.create_task(download_and_send_photos(chat_id, user_id, msg_id, url))
+            return
+
+        allowed_dl, used_today, lim_val = check_daily_limit(user_id)
+        if not allowed_dl:
+            await call.answer(
+                f"⚠️ ယနေ့အတွက် ဒေါင်းလုဒ်ကန့်သတ်ချက် ({used_today}/{lim_val}) ပြည့်သွားပါပြီ။ မနက်ဖြန်မှ ပြန်သုံးပေးပါ!",
+                show_alert=True,
+            )
             return
 
         if user_id not in OWNER_IDS and user_id in active_user_jobs:
@@ -3458,6 +4965,7 @@ async def download_worker(worker_id: int):
                     msg = "❌ YouTube က လက်ရှိ WARP/Proxy IP ကို ခဏကန့်သတ်ထားပါတယ် (HTTP 429)။"
                 elif "sign in to confirm" in combined_lower or "not a bot" in combined_lower:
                     msg = "❌ YouTube က Bot စစ်နေလို့ ဒေါင်းမရဖြစ်နေပါတယ်။ Cookies အသစ်လဲပေးဖို့ လိုပါတယ်။"
+                    trigger_cookie_expiry_alert(url)
                 else:
                     msg = "❌ ဒေါင်းလုဒ်ဆွဲမရပါ။ Link မှားနေတာ သို့မဟုတ် Private Video ဖြစ်နေနိုင်ပါတယ်။"
 
@@ -3574,13 +5082,14 @@ async def download_worker(worker_id: int):
 
 # ================= Startup & aiohttp Webhook Server =================
 async def init_runtime():
-    global main_loop, download_queue, photo_semaphore, extract_semaphore
+    global main_loop, download_queue, photo_semaphore, extract_semaphore, media_tools_semaphore
     global telethon_upload_lock, webhook_lock, broadcast_lock, update_lock, BOT_USERNAME
 
     main_loop = asyncio.get_running_loop()
     download_queue = asyncio.Queue(maxsize=MAX_QUEUE_SIZE)
     photo_semaphore = asyncio.Semaphore(2)
     extract_semaphore = asyncio.Semaphore(3)
+    media_tools_semaphore = asyncio.Semaphore(2)
     telethon_upload_lock = asyncio.Lock()
     webhook_lock = asyncio.Lock()
     broadcast_lock = asyncio.Lock()
@@ -3604,6 +5113,7 @@ async def init_runtime():
         print(f"[get_me Error]: {e}")
 
     asyncio.create_task(setup_bot_commands())
+    asyncio.create_task(vps_health_monitor_loop())
     asyncio.create_task(asyncio.to_thread(init_database))
     if not PROXY_URL:
         asyncio.create_task(asyncio.to_thread(start_warp_proxy))
@@ -3616,16 +5126,21 @@ async def setup_bot_commands():
     default_cmds = [
         BotCommand(command="start", description="Bot စတင်အသုံးပြုရန်"),
         BotCommand(command="search", description="YouTube သီချင်း / ဗီဒီယို ရှာရန်"),
+        BotCommand(command="invite", description="သူငယ်ချင်း ဖိတ်ခေါ်ရန်"),
+        BotCommand(command="top", description="အဆင့်ဇယား (Leaderboard) ကြည့်ရန်"),
         BotCommand(command="help", description="အသုံးပြုနည်း ကြည့်ရန်"),
         BotCommand(command="myid", description="မိမိ Telegram ID ကြည့်ရန်"),
     ]
     owner_cmds = default_cmds + [
-        BotCommand(command="stats", description="Bot အခြေအနေ စစ်ရန် (Owner)"),
+        BotCommand(command="stats", description="VPS + Bot အခြေအနေ စစ်ရန် (Owner)"),
         BotCommand(command="ytcheck", description="YouTube + WARP စစ်ရန် (Owner)"),
         BotCommand(command="setcookies", description="Cookies အသစ်လဲရန် (Owner)"),
         BotCommand(command="update", description="yt-dlp Update တင်ရန် (Owner)"),
         BotCommand(command="broadcast", description="User အားလုံးဆီ စာပို့ရန် (Owner)"),
         BotCommand(command="autogroup", description="Group Auto-DL ဖွင့်/ပိတ်ရန်"),
+        BotCommand(command="ban", description="User ပိတ်ရန် (Owner)"),
+        BotCommand(command="unban", description="User ပြန်ဖွင့်ရန် (Owner)"),
+        BotCommand(command="setlimit", description="တစ်နေ့ဒေါင်းလုဒ် Limit သတ်မှတ်ရန်"),
     ]
     try:
         await bot.set_my_commands(default_cmds, scope=BotCommandScopeDefault())
