@@ -83,6 +83,7 @@ PROXY_URL = os.getenv("PROXY_URL", "").strip()
 MAX_WORKERS = max(1, int(os.getenv("MAX_WORKERS", "1")))
 MAX_QUEUE_SIZE = max(3, int(os.getenv("MAX_QUEUE_SIZE", "8")))
 DEFAULT_DAILY_LIMIT = max(0, int(os.getenv("DAILY_LIMIT", "0")))
+SUB_CHECK_TTL = max(0, int(os.getenv("SUB_CHECK_TTL", "60")))  # Live Force-Sub ပြန်စစ်မည့် စက္ကန့် (60s)
 
 # Telethon (MTProto 2GB Upload - 50MB ကျော်မှသာ On-Demand ဖွင့်မည်)
 RAW_API_ID = os.getenv("API_ID", "").strip()
@@ -218,6 +219,7 @@ firestore_db = None
 db_status_msg = "⚠️ Local JSON (firebase.json မထည့်ရသေးပါ)"
 all_users: set[int] = set()
 verified_users: set[int] = set()
+sub_check_cache: dict[int, float] = {}
 blocked_users: set[int] = set()
 total_downloads = 0
 
@@ -749,6 +751,7 @@ def save_user_record(user, verified: bool = False):
     with users_lock:
         is_new = user_id not in all_users
         newly_verified = verified and (user_id not in verified_users)
+        newly_unverified = (not verified) and (user_id in verified_users)
         was_blocked = user_id in blocked_users
         prof = user_profiles.get(user_id) or {"first_name": first_name or "User", "username": username, "referrals": 0, "downloads": 0, "referred_by": None}
         if first_name:
@@ -762,6 +765,9 @@ def save_user_record(user, verified: bool = False):
         if newly_verified:
             verified_users.add(user_id)
             should_sync = True
+        if newly_unverified:
+            verified_users.discard(user_id)
+            should_sync = True
         if was_blocked:
             blocked_users.discard(user_id)
             should_sync = True
@@ -771,7 +777,7 @@ def save_user_record(user, verified: bool = False):
 
     if firestore_db is not None:
         asyncio.create_task(asyncio.to_thread(_write_user_to_firestore, user_id, username, first_name, verified))
-    elif verified:
+    elif newly_verified or newly_unverified:
         asyncio.create_task(asyncio.to_thread(save_local_users))
 
 
@@ -2544,20 +2550,35 @@ async def run_media_tool_job(
 
 
 # ================= Force Sub & Keyboards =================
-async def is_user_allowed(user) -> bool:
+async def is_user_allowed(user, force_refresh: bool = False) -> bool:
     user_id = user.id
     if user_id in OWNER_IDS:
         save_user_record(user, verified=True)
         return True
-    if user_id in verified_users:
-        if user_id in blocked_users:
-            save_user_record(user, verified=True)
-        return True
+
+    now = time.time()
+    if not force_refresh and SUB_CHECK_TTL > 0:
+        last_ok = sub_check_cache.get(user_id, 0.0)
+        if last_ok > 0.0 and (now - last_ok) < SUB_CHECK_TTL:
+            if user_id in blocked_users:
+                save_user_record(user, verified=True)
+            return True
+
     try:
         member = await bot.get_chat_member(CHANNEL_ID, user_id)
-        if member.status in ("member", "administrator", "creator"):
+        is_member = member.status in ("member", "administrator", "creator") or (
+            member.status == "restricted" and bool(getattr(member, "is_member", False))
+        )
+        if is_member:
+            if len(sub_check_cache) >= 5000:
+                cutoff = now - max(SUB_CHECK_TTL, 60)
+                for k in [k for k, ts in sub_check_cache.items() if ts < cutoff]:
+                    sub_check_cache.pop(k, None)
+            sub_check_cache[user_id] = now
             save_user_record(user, verified=True)
             return True
+
+        sub_check_cache.pop(user_id, None)
         save_user_record(user, verified=False)
         return False
     except Exception as e:
@@ -2574,7 +2595,8 @@ async def send_force_sub_prompt(chat_id: int):
     )
     await bot.send_message(
         chat_id,
-        "⚠️ ဒီ Bot ကို အသုံးပြုဖို့ ကျွန်တော်တို့ရဲ့ Channel ကို တစ်ကြိမ် Join ထားပေးဖို့ လိုအပ်ပါတယ်။\n\n"
+        "⚠️ ဒီ Bot ကို အသုံးပြုဖို့ ကျွန်တော်တို့ရဲ့ Channel ကို Join ထားပေးဖို့ လိုအပ်ပါတယ်။\n"
+        "<i>(Channel မှ ပြန်ထွက်သွားရင် Bot ဆက်သုံးလို့ မရတော့ပါဘူး)</i>\n\n"
         "Join ပြီးရင် အောက်က <b>Join ပြီးပါပြီ</b> ခလုတ်ကို နှိပ်ပါ။",
         reply_markup=markup,
         parse_mode=ParseMode.HTML,
@@ -3562,7 +3584,7 @@ async def send_stats(message: Message):
         f"• Group Auto-DL: {group_auto_hits} | Inline: {inline_query_hits} | Spotify: {spotify_hits} | Tools: {media_tools_hits}\n"
         f"• Database: {db_status_msg}\n"
         f"• Users: {total_u} ဦး (Verified: {verified_u} | Blocked: {blocked_u} | Banned: {len(banned_users)})\n"
-        f"• Security: Daily Limit = {limit_str} | Watch Alerts: {len(WATCH_IDS)} ဦး\n"
+        f"• Security: Daily Limit = {limit_str} | Force-Sub: Live ({SUB_CHECK_TTL}s) | Watch: {len(WATCH_IDS)} ဦး\n"
         f"• Total Downloads: {dl_count}\n"
         f"• yt-dlp: {ytdlp_ver}\n"
         f"• FFmpeg: {has_ffmpeg} | gallery-dl: {has_gdl} | Shazam: {shazam_badge}\n"
@@ -4235,13 +4257,15 @@ async def handle_callbacks(call: CallbackQuery):
 
     if data == "check_sub":
         notify_if_watched(call.from_user, "Channel Join ပြီးကြောင်း ခလုတ်နှိပ်သည်")
-        if await is_user_allowed(call.from_user):
+        if await is_user_allowed(call.from_user, force_refresh=True):
             await call.answer("✅ အတည်ပြုပြီးပါပြီ!")
             await safe_edit_text(
-                "✅ အကောင့်ကို မှတ်ထားပြီးပါပြီ! နောက်တစ်ခါ ထပ် Join စရာမလိုတော့ပါဘူး။\n\n"
-                "အခု Video/Photo Link ပို့နိုင်သလို သီချင်းနာမည် ရိုက်ရှာပြီးလည်း စတင်ဒေါင်းနိုင်ပါပြီ။",
+                "✅ <b>Channel Join ထားကြောင်း အတည်ပြုပြီးပါပြီ!</b>\n\n"
+                "အခု Video/Photo Link ပို့နိုင်သလို သီချင်းနာမည် ရိုက်ရှာပြီးလည်း စတင်ဒေါင်းနိုင်ပါပြီ။\n"
+                "<i>(Bot ကို အမြဲသုံးနိုင်ဖို့ Channel ထဲမှာ ဆက်ရှိနေပေးပါနော်)</i>",
                 chat_id,
                 msg_id,
+                parse_mode=ParseMode.HTML,
             )
             await credit_referral_if_pending(call.from_user)
             pending_pl = pending_start_payloads.pop(user_id, None)
@@ -4255,6 +4279,10 @@ async def handle_callbacks(call: CallbackQuery):
 
     # Media Tools Callback (MP3 / Video Note / Trim / Slowed+Reverb / Bass Boost / Shazam)
     if parts[0] == "mt" and len(parts) == 3:
+        if call.message.chat.type == "private" and not await is_user_allowed(call.from_user):
+            await call.answer("❌ Channel ကို အရင် Join ပါ!", show_alert=True)
+            await send_force_sub_prompt(chat_id)
+            return
         _, action, media_id = parts
         if media_id not in user_media_items:
             await call.answer("⚠️ ဖိုင်သက်တမ်းကုန်သွားပါပြီ။ ဖိုင်ကို ပြန်ပို့ပေးပါ။", show_alert=True)
