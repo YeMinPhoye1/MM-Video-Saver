@@ -3537,16 +3537,17 @@ def _ocr_lyric_frame_batch_sync(
     hint_line = f"Song title: {song_hint[:100]}\n" if song_hint else ""
     prompt = (
         f"{hint_line}"
-        f"You are given {len(frames_b64)} sequential full-size frames from Part {batch_idx + 1} of {total_batches} of a Lyrics Video.\n"
+        f"You are given {len(frames_b64)} sequential full-resolution frames from Part {batch_idx + 1} of {total_batches} of a Lyrics Video.\n"
         "Task: Transcribe EVERY SINGLE lyric line printed on screen in these frames, in exact chronological order from frame 1 to the last frame.\n"
         "Strict OCR rules:\n"
-        "1. Read EVERY Myanmar (Burmese) and/or English character printed on screen with extreme care — pay special attention to Burmese vowels, stacked consonants, and tone marks (e.g., ိ/ီ, ု/ူ, ဲ, ံ, ့, း, ွ, ြ, ျ).\n"
-        "2. Copy the exact words shown on screen — do NOT skip any line, do NOT paraphrase, and do NOT invent lines not shown on screen.\n"
-        "3. When the exact same lyric line stays visible across consecutive frames, write it ONCE.\n"
-        "4. If a line is partially faded in on one frame and complete on the next frame, output the complete line once.\n"
-        "5. Ignore song title cards, singer/composer credits, channel watermarks, @handles, links, subscribe text, and decorative ellipses (...).\n"
-        "6. Output ONLY the raw lyric lines seen in this part (one line per lyric phrase, blank line between stanzas if clear) — NO intro, NO commentary, NO markdown, NO frame numbers.\n"
-        "7. If NONE of these frames show readable song lyrics (e.g. instrumental intro/outro or normal MV with no text), output ONLY: NO_ONSCREEN_LYRICS"
+        "1. Read EVERY Myanmar (Burmese) and/or English character printed on screen with extreme precision — look very closely at stylized/curved Burmese fonts, vowels, stacked consonants, and tone marks (e.g., ိ/ီ, ု/ူ, ဲ, ံ, ့, း, ွ, ြ, ျ, န vs ဆ, ပ vs မ).\n"
+        "2. Put ONE clean musical phrase per line (do NOT merge two separate clauses/lines onto a single long line even if they appear on the same slide).\n"
+        "3. Copy the exact words shown on screen — do NOT skip any line, do NOT paraphrase, and do NOT invent lines not shown on screen.\n"
+        "4. When the exact same lyric line stays visible across consecutive frames, write it ONCE.\n"
+        "5. If a line is partially faded in on one frame and complete on the next frame, output the complete line once.\n"
+        "6. Ignore song title cards, singer/composer credits, channel watermarks, @handles, links, subscribe text, and decorative ellipses (...).\n"
+        "7. Output ONLY the raw lyric lines seen in this part (blank line between stanzas if clear) — NO intro, NO commentary, NO markdown, NO frame numbers.\n"
+        "8. If NONE of these frames show readable song lyrics (e.g. instrumental intro/outro or normal MV with no text), output ONLY: NO_ONSCREEN_LYRICS"
     )
     parsed, dbg = _call_gemini_generate_sync(
         prompt,
@@ -3555,8 +3556,8 @@ def _ocr_lyric_frame_batch_sync(
         use_search=False,
         as_json=False,
         max_tokens=4096,
-        thinking_budget=512,
-        timeout=65,
+        thinking_budget=768,
+        timeout=70,
     )
     if not isinstance(parsed, dict):
         return None, dbg
@@ -3570,11 +3571,9 @@ def _ocr_lyric_frame_batch_sync(
 
 
 def _stitch_lyric_chunks_sync(part_texts: list[str], song_hint: str = "") -> tuple[str | None, str]:
-    """Merges overlapping chronological OCR parts into one complete, clean, typo-checked full song lyrics."""
+    """Merges overlapping chronological OCR parts into one complete, clean, line-broken & cross-chorus verified lyrics sheet."""
     if not part_texts:
         return None, "no parts"
-    if len(part_texts) == 1:
-        return part_texts[0], "single-part"
 
     labeled_parts = "\n\n".join(
         f"=== PART {i + 1} ===\n{txt}" for i, txt in enumerate(part_texts)
@@ -3583,14 +3582,17 @@ def _stitch_lyric_chunks_sync(part_texts: list[str], song_hint: str = "") -> tup
     prompt = (
         f"{hint_line}"
         "Below are chronological OCR transcripts of consecutive overlapping segments of a Lyrics Video from start to finish.\n"
-        "Task: Merge ALL parts into ONE complete, clean, 100% faithful full-song lyrics sheet.\n"
+        "Task: Merge ALL parts into ONE complete, cleanly formatted, 100% faithful full-song lyrics sheet.\n"
         "Strict rules:\n"
         "1. KEEP EVERY SINGLE VERSE, PRE-CHORUS, CHORUS, BRIDGE, AND OUTRO LINE from Part 1 through the very last part — NEVER omit, shorten, or summarize ANY section.\n"
-        "2. ONLY remove the 1–2 duplicate boundary lines where the end of Part N overlaps with the start of Part N+1. DO KEEP every genuine repeated chorus/verse that appears again later in the song.\n"
-        "3. Fix only obvious tiny single-character Burmese/English OCR glitches using natural Myanmar spelling and repeated-chorus consistency — never rewrite lines into different meanings.\n"
-        "4. Strip any stray title/artist credits, channel watermarks, links, or trailing '...'.\n"
-        "5. Group lyrics neatly into verses and choruses separated by a single blank line.\n"
-        "6. Output ONLY the complete clean lyrics — NO intro, NO explanation, NO part headers, NO markdown.\n\n"
+        "2. BOUNDARY DEDUPE ONLY: Remove ONLY the 1–3 duplicate lines where the end of Part N overlaps with the start of Part N+1. DO KEEP every genuine repeated chorus/verse that appears again later in the song.\n"
+        "3. CROSS-CHORUS ALIGNMENT & COMPLETENESS: Compare all repeated occurrences of the Chorus / Pre-Chorus across the song. "
+        "If one chorus occurrence missed a short phrase or clause because of a frame gap/fade while another occurrence has the full line, restore that missing phrase so all repeated choruses are complete and consistent.\n"
+        "4. CLEAN SHORT LINE BREAKS: Format with ONE natural sung phrase per line (split any overly long merged line that combines two separate lyric clauses onto two separate lines, keeping crisp, readable poetic rhythm).\n"
+        "5. GENTLE BURMESE/ENGLISH OCR PROOFREADING: Fix only obvious visual OCR misreads from stylized Burmese fonts where a word is clearly unnatural/nonsensical in Burmese grammar or differs from the cleaner spelling in another chorus (and apply clean Burmese phrase spacing). NEVER rewrite valid lines into different meanings.\n"
+        "6. Strip any stray title/artist credits, channel watermarks, links, or trailing '...'.\n"
+        "7. Group lyrics neatly into stanzas (Verse / Pre-Chorus / Chorus / Bridge / Outro) separated by a single blank line.\n"
+        "8. Output ONLY the complete clean lyrics — NO intro, NO explanation, NO part headers, NO markdown.\n\n"
         f"{labeled_parts}"
     )
     parsed, dbg = _call_gemini_generate_sync(
@@ -3598,14 +3600,17 @@ def _stitch_lyric_chunks_sync(part_texts: list[str], song_hint: str = "") -> tup
         use_search=False,
         as_json=False,
         max_tokens=8192,
-        thinking_budget=512,
-        timeout=55,
+        thinking_budget=1024,
+        timeout=65,
     )
     if isinstance(parsed, dict):
         merged_raw = str(parsed.get("text") or parsed.get("raw_text") or "").strip()
         merged_clean = _clean_lyrics_text_output(merged_raw)
         if len(merged_clean) >= 80:
             return merged_clean, dbg
+
+    if len(part_texts) == 1:
+        return part_texts[0], "single-part-raw"
 
     # Safe fallback: simple boundary-line dedupe join in Python
     joined_lines: list[str] = []
@@ -3632,7 +3637,7 @@ def _extract_lyrics_from_video_frames_sync(
     song_hint: str = "",
     duration_hint: int = 0,
 ) -> tuple[str | None, str]:
-    """Downloads video-only Lyrics Video, extracts untiled crisp 960px individual frames, OCRs in parallel overlapping chunks, and stitches cleanly."""
+    """Downloads video-only 720p Lyrics Video, extracts crisp untiled native-HD frames (up to 1280px), OCRs in parallel overlapping batches, and stitches cleanly."""
     if not GEMINI_API_KEY or not shutil.which("ffmpeg"):
         return None, "No key/ffmpeg"
 
@@ -3663,6 +3668,7 @@ def _extract_lyrics_from_video_frames_sync(
             opts = {
                 "outtmpl": outtmpl,
                 "format": (
+                    "bestvideo[height<=720][height>=480][ext=mp4]/"
                     "bestvideo[height<=720][height>=360][ext=mp4]/"
                     "bestvideo[height<=720][height>=240]/"
                     "best[height<=720][ext=mp4]/"
@@ -3675,7 +3681,7 @@ def _extract_lyrics_from_video_frames_sync(
                 "socket_timeout": 15,
                 "retries": 2,
                 "concurrent_fragment_downloads": 1,
-                "max_filesize": 40 * 1024 * 1024,
+                "max_filesize": 45 * 1024 * 1024,
             }
             if js_rt:
                 opts["js_runtimes"] = js_rt
@@ -3714,10 +3720,14 @@ def _extract_lyrics_from_video_frames_sync(
         return None, "Video download skipped"
 
     eff_dur = min(max(vid_dur or 220, 45), 420)
-    # Extract up to 88 crisp INDIVIDUAL (untiled!) 960px frames (~1 frame every 2.2-4.7s)
-    step_s = max(2.2, eff_dur / 88.0)
+    # Extract up to 100 crisp native-HD (<=1280px, NO downscale blur on 720p!) untiled frames (~1 frame every 2.0-4.2s)
+    step_s = max(2.0, eff_dur / 100.0)
     frame_pattern = os.path.join(DOWNLOAD_DIR, f"{file_prefix}fr_%03d.jpg")
-    vf_chain = f"fps=1/{step_s:.2f},scale='if(gt(iw,ih),960,-2)':'if(gt(iw,ih),-2,960)',unsharp=3:3:0.6:3:3:0.0"
+    vf_chain = (
+        f"fps=1/{step_s:.2f},"
+        "scale='min(1280,iw)':'-2',"
+        "unsharp=3:3:0.5:3:3:0.0"
+    )
 
     ok_ff, err_ff = _run_ffmpeg_sync(
         [
@@ -3731,12 +3741,12 @@ def _extract_lyrics_from_video_frames_sync(
             "-vf",
             vf_chain,
             "-q:v",
-            "4",
+            "3",
             "-threads",
             "1",
             frame_pattern,
         ],
-        timeout=80,
+        timeout=85,
     )
     if not ok_ff:
         return None, f"FFmpeg frame error: {err_ff[:120]}"
@@ -3745,7 +3755,7 @@ def _extract_lyrics_from_video_frames_sync(
         os.path.join(DOWNLOAD_DIR, fn)
         for fn in os.listdir(DOWNLOAD_DIR)
         if fn.startswith(file_prefix + "fr_") and fn.endswith(".jpg")
-    )[:96]
+    )[:108]
 
     if not frame_files:
         return None, "No frames extracted"
@@ -3754,7 +3764,7 @@ def _extract_lyrics_from_video_frames_sync(
     for ff in frame_files:
         try:
             sz = os.path.getsize(ff)
-            if 512 < sz <= 250 * 1024:
+            if 512 < sz <= 450 * 1024:
                 with open(ff, "rb") as f:
                     frames_b64.append(base64.b64encode(f.read()).decode("ascii"))
         except Exception:
@@ -3763,9 +3773,9 @@ def _extract_lyrics_from_video_frames_sync(
     if len(frames_b64) < 3:
         return None, "Too few valid frames"
 
-    # Split into overlapping batches of 24 untiled frames (2-frame overlap prevents any split-line loss!)
-    batch_size = 24
-    overlap = 2
+    # Split into overlapping batches of 20 untiled HD frames (3-frame overlap prevents missing any transition line!)
+    batch_size = 20
+    overlap = 3
     stride = batch_size - overlap
     batches: list[list[str]] = []
     idx_start = 0
@@ -3785,7 +3795,7 @@ def _extract_lyrics_from_video_frames_sync(
         }
         for fut, i in fut_map.items():
             try:
-                batch_outputs[i] = fut.result(timeout=75)
+                batch_outputs[i] = fut.result(timeout=80)
             except Exception as e:
                 batch_outputs[i] = (None, str(e)[:120])
 
