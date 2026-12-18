@@ -91,8 +91,26 @@ RAW_API_ID = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
 API_ID = int(RAW_API_ID) if RAW_API_ID.isdigit() else 0
 
-# Gemini AI (Lyrics Text & Lyric Card Image Recognition — Supports both AQ. Vertex Express & AIza AI Studio)
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+# Gemini AI (Multi-Key Auto-Rotation — Supports multiple AIza AI Studio & AQ. Vertex Express keys separated by commas/newlines)
+def _parse_gemini_keys_raw(*raw_values: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_values:
+        if not raw:
+            continue
+        for tok in re.split(r"[\s,;]+", str(raw).strip()):
+            k = tok.strip().strip('"').strip("'")
+            if len(k) >= 12 and k not in seen:
+                seen.add(k)
+                out.append(k)
+    return out
+
+
+GEMINI_API_KEYS: list[str] = _parse_gemini_keys_raw(
+    os.getenv("GEMINI_API_KEYS", ""),
+    os.getenv("GEMINI_API_KEY", ""),
+)
+GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else ""
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip()
 GEMINI_USE_WARP = os.getenv("GEMINI_USE_WARP", "auto").strip().lower()  # auto | 1 (always WARP) | 0 (direct only)
 # ==============================================================================
@@ -207,6 +225,10 @@ lyrics_fetch_hits = 0
 user_artist_lists: dict[str, dict] = {}
 lyrics_text_cache: dict[str, dict] = {}
 user_search_queries: dict[str, str] = {}
+gemini_key_lock = threading.Lock()
+gemini_rr_index = 0
+gemini_key_cooldowns: dict[tuple[str, str], float] = {}
+gemini_key_last_errors: dict[str, str] = {}
 gemini_last_ok_model = ""
 gemini_force_warp = False
 broadcast_running = False
@@ -1849,67 +1871,182 @@ async def handle_youtube_search(message: Message, query: str):
 
 
 # ================= Lyrics & Lyric Card Photo Search (Gemini AI + Free Fallback) =================
-def get_gemini_key_kind() -> str:
-    if not GEMINI_API_KEY:
+def _mask_gemini_key(key: str) -> str:
+    k = (key or "").strip()
+    if len(k) <= 10:
+        return "***"
+    return f"{k[:6]}…{k[-4:]}"
+
+
+def _gemini_key_fp(key: str) -> str:
+    return hashlib.sha256((key or "").encode("utf-8")).hexdigest()[:12]
+
+
+def get_gemini_key_kind(key: str | None = None) -> str:
+    if key is not None:
+        if not key:
+            return "None"
+        if key.startswith("AQ."):
+            return "Vertex Express (AQ.)"
+        if key.startswith("AIza"):
+            return "AI Studio (AIza)"
+        return "Custom Key"
+
+    with gemini_key_lock:
+        keys = list(GEMINI_API_KEYS)
+    if not keys:
         return "None"
-    if GEMINI_API_KEY.startswith("AQ."):
-        return "Vertex Express (AQ.)"
-    if GEMINI_API_KEY.startswith("AIza"):
-        return "AI Studio (AIza)"
-    return "Custom Key"
+    if len(keys) == 1:
+        return get_gemini_key_kind(keys[0])
+    aiza_cnt = sum(1 for k in keys if k.startswith("AIza"))
+    aq_cnt = sum(1 for k in keys if k.startswith("AQ."))
+    parts_lbl = []
+    if aiza_cnt:
+        parts_lbl.append(f"{aiza_cnt} AIza")
+    if aq_cnt:
+        parts_lbl.append(f"{aq_cnt} AQ.")
+    other_cnt = len(keys) - aiza_cnt - aq_cnt
+    if other_cnt:
+        parts_lbl.append(f"{other_cnt} Custom")
+    return f"Multi-Key ({len(keys)}: {', '.join(parts_lbl)})"
 
 
-def get_gemini_status_label() -> str:
-    if not GEMINI_API_KEY:
-        return "⚠️ Free Fallback Only (GEMINI_API_KEY မထည့်ရသေးပါ)"
-    kind = get_gemini_key_kind()
-    if gemini_last_ok_model:
-        return f"✅ {kind} ({gemini_last_ok_model})"
-    return f"✅ {kind} (Ready)"
-
-
-def _build_gemini_targets() -> list[tuple[str, str, str]]:
-    """Returns list of (endpoint_label, model_name, url) supporting Gemini 3 + 2.5 across both AQ. Vertex Express and AIza AI Studio keys."""
-    if not GEMINI_API_KEY:
-        return []
-
+def _get_active_gemini_models() -> list[str]:
     default_models = [
         "gemini-3-flash-preview",
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
         "gemini-2.0-flash",
     ]
-    models = []
+    models: list[str] = []
     if GEMINI_MODEL:
         models.append(GEMINI_MODEL)
     for m in default_models:
         if m not in models:
             models.append(m)
+    return models
 
-    vertex_targets = []
-    for m in models:
-        ver_path = "v1beta1" if "preview" in m else "v1"
-        vertex_targets.append(
-            (
-                "Vertex",
-                m,
-                f"https://aiplatform.googleapis.com/{ver_path}/publishers/google/models/{m}:generateContent?key={quote(GEMINI_API_KEY)}",
-            )
+
+def _get_key_cooldown_remaining(key: str, model_name: str | None = None) -> int:
+    fp = _gemini_key_fp(key)
+    now = time.time()
+    with gemini_key_lock:
+        dead_until = gemini_key_cooldowns.get((fp, "*"), 0.0)
+        if dead_until > now:
+            return int(dead_until - now) + 1
+        if model_name:
+            m_until = gemini_key_cooldowns.get((fp, model_name), 0.0)
+            if m_until > now:
+                return int(m_until - now) + 1
+            return 0
+        # If no specific model requested, return remaining cooldown for primary model
+        primary_m = _get_active_gemini_models()[0]
+        m_until = gemini_key_cooldowns.get((fp, primary_m), 0.0)
+        return int(m_until - now) + 1 if m_until > now else 0
+
+
+def _set_key_cooldown(key: str, model_name: str, seconds: float, reason: str = ""):
+    fp = _gemini_key_fp(key)
+    until = time.time() + max(5.0, float(seconds))
+    with gemini_key_lock:
+        prev = gemini_key_cooldowns.get((fp, model_name), 0.0)
+        if until > prev:
+            gemini_key_cooldowns[(fp, model_name)] = until
+        if reason:
+            gemini_key_last_errors[fp] = reason[:120]
+
+
+def _clear_key_cooldown(key: str, model_name: str):
+    fp = _gemini_key_fp(key)
+    with gemini_key_lock:
+        gemini_key_cooldowns.pop((fp, model_name), None)
+        gemini_key_cooldowns.pop((fp, "*"), None)
+        gemini_key_last_errors.pop(fp, None)
+
+
+def _sync_gemini_key_globals_locked():
+    global GEMINI_API_KEY
+    GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else ""
+
+
+def _persist_gemini_keys_sync(keys_snapshot: list[str]) -> bool:
+    """Persists all keys into .env under GEMINI_API_KEY (comma-separated) and clears duplicate GEMINI_API_KEYS lines."""
+    env_path = ".env"
+    joined = ",".join(keys_snapshot)
+    try:
+        lines_out = []
+        if os.path.exists(env_path):
+            with open(env_path, "r", encoding="utf-8", errors="ignore") as f:
+                for ln in f:
+                    if not ln.startswith("GEMINI_API_KEY=") and not ln.startswith("GEMINI_API_KEYS="):
+                        lines_out.append(ln.rstrip("\n"))
+        if joined:
+            lines_out.append(f"GEMINI_API_KEY={joined}")
+        with open(env_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines_out).rstrip() + "\n")
+        return True
+    except Exception as e:
+        print(f"[Env Gemini Keys Save Error]: {e}")
+        return False
+
+
+def get_gemini_status_label() -> str:
+    with gemini_key_lock:
+        keys = list(GEMINI_API_KEYS)
+    if not keys:
+        return "⚠️ Free Fallback Only (GEMINI_API_KEY မထည့်ရသေးပါ)"
+    primary_m = _get_active_gemini_models()[0]
+    ready_cnt = sum(1 for k in keys if _get_key_cooldown_remaining(k, primary_m) == 0)
+    if len(keys) == 1:
+        kind = get_gemini_key_kind(keys[0])
+        if gemini_last_ok_model:
+            return f"✅ {kind} ({gemini_last_ok_model})"
+        return f"✅ {kind} ({'Ready' if ready_cnt else 'Cooldown'})"
+    last_part = f" | {gemini_last_ok_model}" if gemini_last_ok_model else ""
+    return f"✅ {len(keys)} Keys Rotation ({ready_cnt}/{len(keys)} Ready{last_part})"
+
+
+def _build_gemini_endpoint_url(ep_label: str, model_name: str, api_key: str) -> str:
+    if ep_label == "Vertex":
+        ver_path = "v1beta1" if "preview" in model_name else "v1"
+        return (
+            f"https://aiplatform.googleapis.com/{ver_path}/publishers/google/models/"
+            f"{model_name}:generateContent?key={quote(api_key)}"
         )
+    return (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model_name}:generateContent?key={quote(api_key)}"
+    )
 
-    studio_targets = [
-        (
-            "AIStudio",
-            m,
-            f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={quote(GEMINI_API_KEY)}",
+
+def _parse_gemini_retry_cooldown(status_code: int, err_body: str) -> tuple[float, bool]:
+    """Returns (cooldown_seconds, mark_key_dead_for_all_models)."""
+    low = (err_body or "").lower()
+    if status_code in (400, 401, 403) and any(
+        k in low
+        for k in (
+            "api key not valid",
+            "api_key_invalid",
+            "api key expired",
+            "api_key_expired",
+            "invalid api key",
+            "key is not valid",
         )
-        for m in models
-    ]
+    ):
+        return 1800.0, True
 
-    # AIStudio endpoint ကို အရင်ဆုံး တိုက်ရိုက်ခေါ်မည် (AQ. / AIza ၂ မျိုးလုံး မြန်ဆန်ပြီး Vertex 403 စောင့်ချိန် မကုန်တော့ပါ)
-    if GEMINI_API_KEY.startswith("AQ."):
-        return studio_targets + vertex_targets[:2]
-    return studio_targets + vertex_targets[:1]
+    if status_code == 429 or "resource_exhausted" in low or "quota" in low:
+        if "limit: 0" in low or "per day" in low or "daily" in low or "rpd" in low:
+            return 1800.0, False
+        m_sec = re.search(r"retry(?:\s+in|delay[\"']?\s*:\s*[\"']?)\s*(\d+(?:\.\d+)?)s", low)
+        if m_sec:
+            try:
+                return max(float(m_sec.group(1)) + 3.0, 65.0), False
+            except Exception:
+                pass
+        return 75.0, False
+
+    return 0.0, False
 
 
 def _is_gemini_region_error(status_code: int, err_body: str) -> bool:
@@ -1980,6 +2117,20 @@ def _extract_json_from_text(raw_text: str) -> dict | None:
     return None
 
 
+def _select_rotated_gemini_keys() -> list[tuple[int, str]]:
+    """Returns 1-based (slot_num, api_key) rotated via thread-safe round-robin so parallel batches spread across keys."""
+    global gemini_rr_index
+    with gemini_key_lock:
+        if not GEMINI_API_KEYS:
+            return []
+        n = len(GEMINI_API_KEYS)
+        start = gemini_rr_index % n
+        gemini_rr_index = (gemini_rr_index + 1) % n
+        ordered = [(idx + 1, GEMINI_API_KEYS[idx]) for idx in range(start, n)]
+        ordered += [(idx + 1, GEMINI_API_KEYS[idx]) for idx in range(0, start)]
+        return ordered
+
+
 def _call_gemini_generate_sync(
     prompt: str,
     image_b64: str | None = None,
@@ -1992,11 +2143,13 @@ def _call_gemini_generate_sync(
     max_tokens: int = 2048,
     thinking_budget: int | None = None,
     timeout: int = 24,
+    forced_keys: list[tuple[int, str]] | None = None,
 ) -> tuple[dict | None, str]:
-    """Calls Gemini REST API (Text / Image / Audio + optional Google Search Grounding) with automatic WARP bypass."""
+    """Calls Gemini REST API with Multi-Key Round-Robin Rotation, per-(key,model) 429 cooldowns, model fallback, and automatic WARP bypass."""
     global gemini_last_ok_model, gemini_force_warp
 
-    if not GEMINI_API_KEY:
+    rotated_keys = forced_keys if forced_keys is not None else _select_rotated_gemini_keys()
+    if not rotated_keys:
         return None, "GEMINI_API_KEY မထည့်ရသေးပါ"
 
     parts: list[dict] = [{"text": prompt}]
@@ -2026,9 +2179,9 @@ def _call_gemini_generate_sync(
             pl["tools"] = [{"google_search": {}}]
         return pl
 
-    targets = _build_gemini_targets()
+    models = _get_active_gemini_models()
     errors: list[str] = []
-    vertex_api_disabled = False
+    vertex_disabled_fps: set[str] = set()
 
     use_warp_now = (GEMINI_USE_WARP in ("1", "true", "yes", "on")) or gemini_force_warp
     active_proxies = None
@@ -2054,67 +2207,114 @@ def _call_gemini_generate_sync(
 
     search_modes = [True, False] if use_search else [False]
 
-    for ep_label, model_name, url in targets:
-        if ep_label == "Vertex" and vertex_api_disabled:
-            continue
+    # Model-first across all healthy keys: if Key #1 hits 429 on primary model, immediately rotate to Key #2..#N on the SAME primary model!
+    for model_name in models:
+        healthy_keys = [
+            (slot, k) for slot, k in rotated_keys
+            if forced_keys is not None or _get_key_cooldown_remaining(k, model_name) == 0
+        ]
+        # If every key is currently cooling down on this model, try only the soonest-expiring non-dead key as last resort
+        if not healthy_keys:
+            non_dead = [
+                (slot, k) for slot, k in rotated_keys
+                if _get_key_cooldown_remaining(k, "*") == 0
+            ]
+            if non_dead:
+                non_dead.sort(key=lambda item: _get_key_cooldown_remaining(item[1], model_name))
+                healthy_keys = non_dead[:1]
 
-        for with_search in search_modes:
-            use_think_cfg = thinking_budget is not None
-            payload = _build_payload(with_search, use_thinking_cfg=use_think_cfg)
-            should_try_without_search = False
-            for pass_idx in range(3):
-                try:
-                    resp = requests.post(url, json=payload, timeout=timeout, proxies=active_proxies)
-                    if resp.status_code == 200:
-                        out_text = _extract_gemini_text_from_response(resp.json())
-                        if out_text:
-                            suffix = ("+Search" if with_search else "") + ("+WARP" if via_warp else "")
-                            gemini_last_ok_model = f"{ep_label}:{model_name}{suffix}"
-                            if not as_json:
-                                return {"text": out_text}, f"OK-Plain ({ep_label}:{model_name}{suffix})"
-                            parsed = _extract_json_from_text(out_text)
-                            if parsed is not None:
-                                return parsed, f"OK ({ep_label}:{model_name}{suffix})"
-                            return {"raw_text": out_text}, f"OK-Text ({ep_label}:{model_name}{suffix})"
-                        errors.append(f"[{ep_label}:{model_name}] Empty candidate")
-                        break
+        for slot_num, api_key in healthy_keys:
+            fp = _gemini_key_fp(api_key)
+            ep_list = ["AIStudio", "Vertex"] if api_key.startswith("AQ.") else ["AIStudio"]
 
-                    err_body = (resp.text or "").strip().replace("\n", " ")[:220]
+            for ep_label in ep_list:
+                if ep_label == "Vertex" and fp in vertex_disabled_fps:
+                    continue
 
-                    if pass_idx == 0 and _is_gemini_region_error(resp.status_code, err_body) and _try_enable_warp():
-                        continue
+                url = _build_gemini_endpoint_url(ep_label, model_name, api_key)
+                key_quota_hit = False
 
-                    # If thinkingConfig isn't supported by a model/endpoint, strip it and retry immediately
-                    if use_think_cfg and resp.status_code == 400 and "thinking" in err_body.lower():
-                        use_think_cfg = False
-                        payload = _build_payload(with_search, use_thinking_cfg=False)
-                        continue
+                for with_search in search_modes:
+                    use_think_cfg = thinking_budget is not None
+                    payload = _build_payload(with_search, use_thinking_cfg=use_think_cfg)
+                    should_try_without_search = False
 
-                    # If google_search tool isn't supported on this model/tier, retry same target without tool
-                    if with_search and resp.status_code in (400, 403, 429):
-                        low_e = err_body.lower()
-                        if any(k in low_e for k in ("google_search", "search", "tool", "grounding", "not supported", "quota")):
-                            should_try_without_search = True
+                    for pass_idx in range(3):
+                        try:
+                            resp = requests.post(url, json=payload, timeout=timeout, proxies=active_proxies)
+                            if resp.status_code == 200:
+                                out_text = _extract_gemini_text_from_response(resp.json())
+                                if out_text:
+                                    _clear_key_cooldown(api_key, model_name)
+                                    suffix = ("+Search" if with_search else "") + ("+WARP" if via_warp else "")
+                                    k_tag = f"#{slot_num} " if len(GEMINI_API_KEYS) > 1 else ""
+                                    gemini_last_ok_model = f"{k_tag}{ep_label}:{model_name}{suffix}"
+                                    if not as_json:
+                                        return {"text": out_text}, f"OK-Plain ({k_tag}{ep_label}:{model_name}{suffix})"
+                                    parsed = _extract_json_from_text(out_text)
+                                    if parsed is not None:
+                                        return parsed, f"OK ({k_tag}{ep_label}:{model_name}{suffix})"
+                                    return {"raw_text": out_text}, f"OK-Text ({k_tag}{ep_label}:{model_name}{suffix})"
+                                errors.append(f"[K#{slot_num}:{ep_label}:{model_name}] Empty candidate")
+                                break
+
+                            err_body = (resp.text or "").strip().replace("\n", " ")[:220]
+
+                            if pass_idx == 0 and _is_gemini_region_error(resp.status_code, err_body) and _try_enable_warp():
+                                continue
+
+                            # Strip thinkingConfig if model/endpoint doesn't support it
+                            if use_think_cfg and resp.status_code == 400 and "thinking" in err_body.lower():
+                                use_think_cfg = False
+                                payload = _build_payload(with_search, use_thinking_cfg=False)
+                                continue
+
+                            # Check invalid key or 429 quota -> cooldown this key immediately & rotate!
+                            cd_sec, is_dead = _parse_gemini_retry_cooldown(resp.status_code, err_body)
+                            if is_dead:
+                                _set_key_cooldown(api_key, "*", cd_sec, f"Invalid key (HTTP {resp.status_code})")
+                                errors.append(f"[K#{slot_num}:{ep_label}:{model_name}] HTTP {resp.status_code}: {err_body}")
+                                key_quota_hit = True
+                                break
+
+                            if resp.status_code == 429:
+                                # If google_search grounding specifically caused 429, try without search once; else cooldown key & rotate immediately!
+                                if with_search and any(k in err_body.lower() for k in ("google_search", "grounding", "search")):
+                                    should_try_without_search = True
+                                    break
+                                _set_key_cooldown(api_key, model_name, cd_sec or 75.0, f"429 Quota ({model_name})")
+                                errors.append(f"[K#{slot_num}:{ep_label}:{model_name}] HTTP 429: {err_body}")
+                                key_quota_hit = True
+                                break
+
+                            # If google_search tool isn't supported on this model/tier, retry same target without tool
+                            if with_search and resp.status_code in (400, 403):
+                                low_e = err_body.lower()
+                                if any(k in low_e for k in ("google_search", "search", "tool", "grounding", "not supported")):
+                                    should_try_without_search = True
+                                    break
+
+                            errors.append(f"[K#{slot_num}:{ep_label}:{model_name}] HTTP {resp.status_code}: {err_body}")
+
+                            if ep_label == "Vertex" and resp.status_code == 403 and (
+                                "has not been used in project" in err_body.lower() or "it is disabled" in err_body.lower()
+                            ):
+                                vertex_disabled_fps.add(fp)
+                            break
+                        except Exception as e:
+                            if pass_idx == 0 and _try_enable_warp():
+                                continue
+                            errors.append(f"[K#{slot_num}:{ep_label}:{model_name}] {str(e)[:120]}")
                             break
 
-                    errors.append(f"[{ep_label}:{model_name}] HTTP {resp.status_code}: {err_body}")
+                    if key_quota_hit or not should_try_without_search:
+                        break
 
-                    if ep_label == "Vertex" and resp.status_code == 403 and (
-                        "has not been used in project" in err_body.lower() or "it is disabled" in err_body.lower()
-                    ):
-                        vertex_api_disabled = True
-                    break
-                except Exception as e:
-                    if pass_idx == 0 and _try_enable_warp():
-                        continue
-                    errors.append(f"[{ep_label}:{model_name}] {str(e)[:120]}")
+                if key_quota_hit:
+                    # Skip remaining endpoints for this same cooled key and rotate straight to next key!
                     break
 
-            if not should_try_without_search:
-                break
-
-    return None, " | ".join(errors[:2]) or "Gemini request failed"
-
+    return None, " | ".join(errors[:3]) or "Gemini request failed"
 
 def _search_lrclib_sync(lyrics_query: str) -> dict | None:
     try:
@@ -6571,35 +6771,204 @@ def _update_env_file_sync(key_name: str, key_val: str) -> bool:
 
 @dp.message(Command("setgemini"))
 async def handle_setgemini_cmd(message: Message):
-    global GEMINI_API_KEY, gemini_last_ok_model, gemini_force_warp
+    global gemini_last_ok_model, gemini_force_warp
     if not message.from_user or message.from_user.id not in OWNER_IDS:
         return
 
     parts = (message.text or "").split(None, 1)
     if len(parts) < 2 or not parts[1].strip():
         await message.reply(
-            "🔑 <b>Telegram ကနေ Gemini API Key လဲနည်း</b>\n\n"
-            "<code>/setgemini YOUR_API_KEY</code> လို့ ပို့လိုက်ရုံနဲ့ VPS Restart မလိုဘဲ ချက်ချင်းပြောင်းပေးပါမယ်။\n"
-            "• AI Studio (<code>AIza...</code>) ရော Vertex Express (<code>AQ....</code>) ပါ ၂ မျိုးလုံး ရပါတယ်။",
+            "🔑 <b>Gemini Multi-Key Rotation စီမံနည်း</b>\n\n"
+            "• <b>Key အားလုံး အစားထိုးထည့်ရန်:</b>\n"
+            "<code>/setgemini KEY1,KEY2,KEY3</code>\n"
+            "• <b>Key အသစ် ထပ်တိုးရန် (Free Multi-Key):</b>\n"
+            "<code>/addgemini AIzaSy...</code> (တစ်ခါတည်း ကော်မာ/Enter ခံပြီး အများကြီး ထည့်လို့ရပါတယ်)\n"
+            "• <b>Key စာရင်း &amp; Cooldown ကြည့်ရန်:</b> <code>/listgemini</code>\n"
+            "• <b>Key ဖျက်ရန်:</b> <code>/delgemini 2</code>\n"
+            "• <b>Key အားလုံး စမ်းစစ်ရန်:</b> <code>/aicheck</code> သို့ <code>/aicheck all</code>",
             parse_mode=ParseMode.HTML,
         )
         return
 
-    new_key = parts[1].strip()
-    GEMINI_API_KEY = new_key
+    new_keys = _parse_gemini_keys_raw(parts[1])
+    if not new_keys:
+        await message.reply("❌ API Key ပုံစံ မမှန်ပါ (အနည်းဆုံး စာလုံး ၁၂ လုံး ရှိရပါမယ်)။")
+        return
+
+    with gemini_key_lock:
+        GEMINI_API_KEYS.clear()
+        GEMINI_API_KEYS.extend(new_keys)
+        _sync_gemini_key_globals_locked()
+        gemini_key_cooldowns.clear()
+        gemini_key_last_errors.clear()
+        keys_snap = list(GEMINI_API_KEYS)
+
     gemini_last_ok_model = ""
     gemini_force_warp = False
-    saved = await asyncio.to_thread(_update_env_file_sync, "GEMINI_API_KEY", new_key)
+    saved = await asyncio.to_thread(_persist_gemini_keys_sync, keys_snap)
     try:
         await bot.delete_message(message.chat.id, message.message_id)
     except Exception:
         pass
     await bot.send_message(
         message.chat.id,
-        f"✅ <b>Gemini API Key အသစ် ပြောင်းပြီးပါပြီ!</b>\n"
-        f"• Key Type: <code>{html.escape(get_gemini_key_kind())}</code>\n"
+        f"✅ <b>Gemini API Key စာရင်း အသစ်ပြောင်းပြီးပါပြီ!</b>\n"
+        f"• စုစုပေါင်း: <b>{len(keys_snap)} ခု</b> (<code>{html.escape(get_gemini_key_kind())}</code>)\n"
         f"• .env Save: {'✅ Saved' if saved else '⚠️ RAM Only'}\n\n"
-        f"👉 <code>/aicheck</code> ပို့ပြီး ချက်ချင်း စမ်းစစ်ကြည့်ပါ။",
+        f"👉 Key ထပ်တိုးရန် <code>/addgemini KEY</code> | စမ်းစစ်ရန် <code>/aicheck all</code> ပို့ပါ။",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@dp.message(Command("addgemini"))
+async def handle_addgemini_cmd(message: Message):
+    global gemini_last_ok_model
+    if not message.from_user or message.from_user.id not in OWNER_IDS:
+        return
+
+    parts = (message.text or "").split(None, 1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.reply(
+            "➕ <b>Gemini Free Key ထပ်တိုးနည်း (Multi-Key Rotation)</b>\n\n"
+            "Gmail အကောင့်တစ်ခုစီကနေ https://aistudio.google.com/apikey မှာ Free Key (<code>AIza...</code>) ထုတ်ပြီး အောက်ပါအတိုင်း ပို့လိုက်ပါ—\n"
+            "• ၁ ခုချင်းထည့်ရန်: <code>/addgemini AIzaSyXXXX...</code>\n"
+            "• အများကြီးတစ်ခါတည်းထည့်ရန်: <code>/addgemini KEY1, KEY2, KEY3</code>\n\n"
+            "⚡ Key တစ်ခု Quota (<code>429</code>) ပြည့်တာနဲ့ နောက် Key ကို အလိုအလျောက် ပြောင်းသုံးပေးသွားပါမယ်!",
+            parse_mode=ParseMode.HTML,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+        return
+
+    incoming = _parse_gemini_keys_raw(parts[1])
+    if not incoming:
+        await message.reply("❌ ထည့်မယ့် API Key မမှန်ပါ။")
+        return
+
+    added_cnt = 0
+    dup_cnt = 0
+    with gemini_key_lock:
+        for k in incoming:
+            if k in GEMINI_API_KEYS:
+                dup_cnt += 1
+            else:
+                GEMINI_API_KEYS.append(k)
+                added_cnt += 1
+        _sync_gemini_key_globals_locked()
+        keys_snap = list(GEMINI_API_KEYS)
+
+    saved = await asyncio.to_thread(_persist_gemini_keys_sync, keys_snap)
+    try:
+        await bot.delete_message(message.chat.id, message.message_id)
+    except Exception:
+        pass
+
+    dup_note = f" (ထပ်နေ၍ကျော်: {dup_cnt})" if dup_cnt else ""
+    await bot.send_message(
+        message.chat.id,
+        f"✅ <b>Gemini Key ထပ်တိုးပြီးပါပြီ!</b>\n\n"
+        f"• အသစ်ထပ်တိုး: <b>+{added_cnt} ခု</b>{dup_note}\n"
+        f"• စုစုပေါင်း Rotation Pool: <b>{len(keys_snap)} ခု</b> (<code>{html.escape(get_gemini_key_kind())}</code>)\n"
+        f"• .env Save: {'✅ Saved' if saved else '⚠️ RAM Only'}\n\n"
+        f"👉 <code>/listgemini</code> နဲ့ စာရင်းကြည့်နိုင်ပြီး <code>/aicheck all</code> နဲ့ အကုန်စမ်းစစ်နိုင်ပါတယ်။",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@dp.message(Command("listgemini", "geminikeys"))
+async def handle_listgemini_cmd(message: Message):
+    if not message.from_user or message.from_user.id not in OWNER_IDS:
+        return
+
+    with gemini_key_lock:
+        keys_snap = list(GEMINI_API_KEYS)
+        err_snap = dict(gemini_key_last_errors)
+
+    if not keys_snap:
+        await message.reply(
+            "⚠️ လက်ရှိ Gemini API Key တစ်ခုမှ မထည့်ရသေးပါ!\n\n"
+            "<code>/addgemini AIza...</code> နဲ့ ထည့်နိုင်ပါတယ်။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    primary_m = _get_active_gemini_models()[0]
+    lines = [
+        f"🔑 <b>Gemini Multi-Key Pool ({len(keys_snap)} ခု)</b>",
+        f"• Primary Model: <code>{html.escape(primary_m)}</code>",
+        f"• Fallback Chain: <code>{html.escape(' → '.join(_get_active_gemini_models()))}</code>\n",
+    ]
+    for idx, k in enumerate(keys_snap, start=1):
+        masked = _mask_gemini_key(k)
+        k_kind = "AIza" if k.startswith("AIza") else ("AQ." if k.startswith("AQ.") else "Custom")
+        dead_rem = _get_key_cooldown_remaining(k, "*")
+        cd_rem = _get_key_cooldown_remaining(k, primary_m)
+        fp = _gemini_key_fp(k)
+        last_e = err_snap.get(fp, "")
+        if dead_rem > 0:
+            st = f"❌ Invalid ({dead_rem}s)"
+        elif cd_rem > 0:
+            st = f"⏳ Cooldown {cd_rem}s"
+        else:
+            st = "✅ Ready"
+        note = f" — <i>{html.escape(last_e[:50])}</i>" if (last_e and (dead_rem > 0 or cd_rem > 0)) else ""
+        lines.append(f"<b>#{idx}.</b> <code>{html.escape(masked)}</code> [{k_kind}] • {st}{note}")
+
+    lines.append(
+        "\n• ထပ်တိုးရန်: <code>/addgemini KEY</code>\n"
+        "• ဖျက်ရန်: <code>/delgemini 1</code> (သို့ Cooldown ရှင်းရန် <code>/delgemini reset</code>)\n"
+        "• အားလုံးစမ်းရန်: <code>/aicheck all</code>"
+    )
+    await message.reply("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+@dp.message(Command("delgemini"))
+async def handle_delgemini_cmd(message: Message):
+    global gemini_last_ok_model
+    if not message.from_user or message.from_user.id not in OWNER_IDS:
+        return
+
+    parts = (message.text or "").split(None, 1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.reply(
+            "🗑 <b>Gemini Key ဖျက်နည်း</b>\n\n"
+            "• နံပါတ်ဖြင့်ဖျက်ရန်: <code>/delgemini 1</code> (<code>/listgemini</code> မှာ နံပါတ်ကြည့်ပါ)\n"
+            "• Cooldown အားလုံး ချက်ချင်းပြန်ဖွင့်ရန်: <code>/delgemini reset</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    arg = parts[1].strip().lower()
+    if arg in ("reset", "cooldown", "unblock"):
+        with gemini_key_lock:
+            gemini_key_cooldowns.clear()
+            gemini_key_last_errors.clear()
+            cnt = len(GEMINI_API_KEYS)
+        await message.reply(f"✅ Key <b>{cnt} ခု</b> လုံးရဲ့ Cooldown ကို ရှင်းလင်းပြီး Ready ပြန်လုပ်လိုက်ပါပြီ!", parse_mode=ParseMode.HTML)
+        return
+
+    if not arg.isdigit():
+        await message.reply("⚠️ ဖျက်ချင်တဲ့ Key နံပါတ် (ဥပမာ <code>/delgemini 2</code>) သို့မဟုတ် <code>/delgemini reset</code> လို့ ပို့ပေးပါ။", parse_mode=ParseMode.HTML)
+        return
+
+    idx = int(arg)
+    with gemini_key_lock:
+        if idx < 1 or idx > len(GEMINI_API_KEYS):
+            total_k = len(GEMINI_API_KEYS)
+            await message.reply(f"⚠️ နံပါတ် မမှန်ပါ (1 မှ {total_k} အတွင်းသာ ရွေးပါ)။")
+            return
+        removed = GEMINI_API_KEYS.pop(idx - 1)
+        fp = _gemini_key_fp(removed)
+        for ck in [ck for ck in gemini_key_cooldowns if ck[0] == fp]:
+            gemini_key_cooldowns.pop(ck, None)
+        gemini_key_last_errors.pop(fp, None)
+        _sync_gemini_key_globals_locked()
+        keys_snap = list(GEMINI_API_KEYS)
+
+    gemini_last_ok_model = ""
+    saved = await asyncio.to_thread(_persist_gemini_keys_sync, keys_snap)
+    await message.reply(
+        f"🗑 Key <b>#{idx}</b> (<code>{html.escape(_mask_gemini_key(removed))}</code>) ကို ဖျက်လိုက်ပါပြီ!\n"
+        f"• ကျန်ရှိ Key: <b>{len(keys_snap)} ခု</b> | .env: {'✅ Saved' if saved else '⚠️ RAM Only'}",
         parse_mode=ParseMode.HTML,
     )
 
@@ -6612,10 +6981,10 @@ async def handle_setmodel_cmd(message: Message):
 
     parts = (message.text or "").split(None, 1)
     if len(parts) < 2 or not parts[1].strip():
-        cur_m = GEMINI_MODEL or "Auto (gemini-3-flash-preview → 2.5-flash)"
+        cur_m = GEMINI_MODEL or "Auto (gemini-3-flash-preview → 2.5-flash → 2.5-flash-lite)"
         await message.reply(
             f"🤖 <b>လက်ရှိ Gemini Model:</b> <code>{html.escape(cur_m)}</code>\n\n"
-            f"• Model ပြောင်းရန်: <code>/setmodel gemini-3-flash-preview</code> (သို့ <code>gemini-2.5-flash</code>)\n"
+            f"• Model ပြောင်းရန်: <code>/setmodel gemini-2.5-flash</code> (သို့ <code>gemini-3-flash-preview</code>)\n"
             f"• Auto ပြန်ထားရန်: <code>/setmodel auto</code>",
             parse_mode=ParseMode.HTML,
         )
@@ -6626,7 +6995,7 @@ async def handle_setmodel_cmd(message: Message):
         GEMINI_MODEL = ""
         await asyncio.to_thread(_update_env_file_sync, "GEMINI_MODEL", "")
         gemini_last_ok_model = ""
-        await message.reply("✅ Gemini Model ကို <b>Auto (Gemini 3 Flash → 2.5 Flash)</b> ပြန်ထားလိုက်ပါပြီ!", parse_mode=ParseMode.HTML)
+        await message.reply("✅ Gemini Model ကို <b>Auto (Gemini 3 Flash → 2.5 Flash → 2.5 Flash-Lite)</b> ပြန်ထားလိုက်ပါပြီ!", parse_mode=ParseMode.HTML)
     else:
         GEMINI_MODEL = val
         await asyncio.to_thread(_update_env_file_sync, "GEMINI_MODEL", val)
@@ -6639,12 +7008,47 @@ async def handle_aicheck_cmd(message: Message):
     if not message.from_user or message.from_user.id not in OWNER_IDS:
         return
 
-    if not GEMINI_API_KEY:
+    with gemini_key_lock:
+        keys_snap = list(GEMINI_API_KEYS)
+
+    if not keys_snap:
         await message.reply(
             "⚠️ <code>GEMINI_API_KEY</code> မထည့်ရသေးပါ!\n\n"
-            "<code>/setgemini YOUR_API_KEY</code> လို့ ဒီ Chat ထဲ တိုက်ရိုက်ပို့ပြီး ချိတ်ဆက်နိုင်ပါတယ်။",
+            "<code>/addgemini AIza...</code> လို့ ဒီ Chat ထဲ တိုက်ရိုက်ပို့ပြီး ချိတ်ဆက်နိုင်ပါတယ်။",
             parse_mode=ParseMode.HTML,
         )
+        return
+
+    cmd_parts = (message.text or "").split()
+    check_all = len(cmd_parts) > 1 and cmd_parts[1].lower() in ("all", "keys", "pool")
+
+    if check_all:
+        status_msg = await message.reply(f"🧪 Gemini Key <b>{len(keys_snap)} ခု</b> လုံးကို တစ်ခုချင်း စမ်းသပ်စစ်ဆေးနေပါတယ်...", parse_mode=ParseMode.HTML)
+
+        def _test_all_keys_sync():
+            rows = []
+            for idx, k in enumerate(keys_snap, start=1):
+                t0 = time.time()
+                p_res, dbg_s = _call_gemini_generate_sync(
+                    'Reply ONLY JSON: {"ok": true}',
+                    use_search=False,
+                    timeout=18,
+                    forced_keys=[(idx, k)],
+                )
+                ms_k = int((time.time() - t0) * 1000)
+                rows.append((idx, _mask_gemini_key(k), bool(p_res), dbg_s, ms_k))
+            return rows
+
+        test_rows = await asyncio.to_thread(_test_all_keys_sync)
+        ok_cnt = sum(1 for r in test_rows if r[2])
+        out_lines = [f"🧪 <b>Multi-Key Health Check ({ok_cnt}/{len(test_rows)} OK)</b>\n"]
+        for idx, masked, is_ok, dbg_s, ms_k in test_rows:
+            if is_ok:
+                out_lines.append(f"✅ <b>#{idx}</b> <code>{html.escape(masked)}</code> — {ms_k}ms • <code>{html.escape(dbg_s[:70])}</code>")
+            else:
+                out_lines.append(f"❌ <b>#{idx}</b> <code>{html.escape(masked)}</code> — <code>{html.escape(dbg_s[:110])}</code>")
+        out_lines.append("\n👉 မကောင်းတဲ့ Key ရှိရင် <code>/delgemini နံပါတ်</code> နဲ့ ဖျက်နိုင်ပါတယ်။")
+        await safe_edit_text("\n".join(out_lines), message.chat.id, status_msg.message_id, parse_mode=ParseMode.HTML)
         return
 
     status_msg = await message.reply("🧪 Gemini AI ချိတ်ဆက်မှုကို စမ်းသပ်စစ်ဆေးနေပါတယ်...")
@@ -6665,11 +7069,12 @@ async def handle_aicheck_cmd(message: Message):
         sample = json.dumps(parsed, ensure_ascii=False)[:220]
         await safe_edit_text(
             f"✅ <b>Gemini AI ချိတ်ဆက်မှု အောင်မြင်ပါတယ်!</b>\n\n"
-            f"• Key Type: <code>{html.escape(get_gemini_key_kind())}</code>\n"
+            f"• Key Pool: <code>{html.escape(get_gemini_key_kind())}</code>\n"
             f"• Result: <code>{html.escape(dbg)}</code>\n"
             f"• Region Bypass (WARP): <code>{html.escape(GEMINI_USE_WARP)} (active={gemini_force_warp})</code>\n"
             f"• Latency: <b>{ms} ms</b>\n"
-            f"• Test Output: <code>{html.escape(sample)}</code>",
+            f"• Test Output: <code>{html.escape(sample)}</code>\n\n"
+            f"💡 Key အားလုံးစစ်ရန် <code>/aicheck all</code> | စာရင်းကြည့်ရန် <code>/listgemini</code>",
             message.chat.id,
             status_msg.message_id,
             parse_mode=ParseMode.HTML,
@@ -6682,24 +7087,23 @@ async def handle_aicheck_cmd(message: Message):
             extra_tip = (
                 f"\n\n🔧 <b>ဖြေရှင်းနည်း ၁ (လက်ရှိ AQ. Key ဖွင့်ရန်):</b>\n"
                 f"https://console.cloud.google.com/apis/library/aiplatform.googleapis.com?project={proj_num} ကို ဖွင့်ပြီး <b>Enable</b> နှိပ်ပါ။\n\n"
-                f"🔧 <b>ဖြေရှင်းနည်း ၂ (ပိုလွယ် — Free AI Studio Key):</b>\n"
-                f"https://aistudio.google.com/apikey မှာ <code>AIza...</code> Key ထုတ်ပြီး <code>/setgemini AIza...</code> ပို့လိုက်ပါ (မြန်မာ Region Block ဖြစ်ရင် Bot က WARP နဲ့ အလိုအလျောက် ကျော်ပေးပါမယ်)။"
+                f"🔧 <b>ဖြေရှင်းနည်း ၂ (Free Multi-Key Rotation):</b>\n"
+                f"https://aistudio.google.com/apikey မှာ <code>AIza...</code> Key တွေထုတ်ပြီး <code>/addgemini AIza...</code> နဲ့ ထပ်တိုးထည့်လိုက်ပါ။"
             )
         else:
             extra_tip = (
-                "\n\n💡 စစ်ဆေးရန်: <code>/setgemini AIza...</code> နဲ့ AI Studio Key ပြောင်းစမ်းကြည့်ပါ။"
+                "\n\n💡 Free Key အသစ်ထပ်တိုးရန်: <code>/addgemini AIza...</code> | Key စာရင်းကြည့်ရန်: <code>/listgemini</code>"
             )
 
         await safe_edit_text(
             f"❌ <b>Gemini AI ချိတ်ဆက်မှု မအောင်မြင်ပါ</b>\n\n"
-            f"• Key Type: <code>{html.escape(get_gemini_key_kind())}</code>\n"
+            f"• Key Pool: <code>{html.escape(get_gemini_key_kind())}</code>\n"
             f"• Error: <code>{html.escape(dbg[:360])}</code>{extra_tip}",
             message.chat.id,
             status_msg.message_id,
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
         )
-
 
 @dp.message(Command("stats"))
 async def send_stats(message: Message):
@@ -6761,7 +7165,7 @@ async def send_stats(message: Message):
         f"• WARP: {warp_status_msg}\n"
         f"• Active YT Proxy: {proxy_status}\n"
         f"• Cookies: {cookie_status}\n"
-        f"• Owner: /setcookies | /update | /ytcheck | /aicheck | /broadcast | /ban | /unban | /setlimit"
+        f"• Owner: /addgemini | /listgemini | /delgemini | /aicheck | /setcookies | /update | /ytcheck | /broadcast | /ban | /setlimit"
     )
 
 
@@ -8715,7 +9119,10 @@ async def setup_bot_commands():
         BotCommand(command="stats", description="VPS + Bot အခြေအနေ စစ်ရန် (Owner)"),
         BotCommand(command="ytcheck", description="YouTube + WARP စစ်ရန် (Owner)"),
         BotCommand(command="aicheck", description="Gemini AI ချိတ်ဆက်မှု စစ်ရန် (Owner)"),
-        BotCommand(command="setgemini", description="Gemini API Key အသစ်လဲရန် (Owner)"),
+        BotCommand(command="addgemini", description="Gemini Free Key ထပ်တိုးရန် (Owner)"),
+        BotCommand(command="listgemini", description="Gemini Key စာရင်း & Status ကြည့်ရန် (Owner)"),
+        BotCommand(command="delgemini", description="Gemini Key ဖျက် / Cooldown ရှင်းရန် (Owner)"),
+        BotCommand(command="setgemini", description="Gemini Key အားလုံး အစားထိုးရန် (Owner)"),
         BotCommand(command="setmodel", description="Gemini Model ပြောင်းရန် (Owner)"),
         BotCommand(command="setcookies", description="Cookies အသစ်လဲရန် (Owner)"),
         BotCommand(command="update", description="yt-dlp Update တင်ရန် (Owner)"),
