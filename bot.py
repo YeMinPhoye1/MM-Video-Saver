@@ -93,6 +93,7 @@ API_ID = int(RAW_API_ID) if RAW_API_ID.isdigit() else 0
 # Gemini AI (Lyrics Text & Lyric Card Image Recognition — Supports both AQ. Vertex Express & AIza AI Studio)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip()
+GEMINI_USE_WARP = os.getenv("GEMINI_USE_WARP", "auto").strip().lower()  # auto | 1 (always WARP) | 0 (direct only)
 # ==============================================================================
 
 try:
@@ -201,6 +202,7 @@ spotify_hits = 0
 lyrics_search_hits = 0
 user_search_queries: dict[str, str] = {}
 gemini_last_ok_model = ""
+gemini_force_warp = False
 broadcast_running = False
 
 # Security & Health Alerts
@@ -1860,11 +1862,16 @@ def get_gemini_status_label() -> str:
 
 
 def _build_gemini_targets() -> list[tuple[str, str, str]]:
-    """Returns list of (endpoint_label, model_name, url) supporting both AQ. Vertex AI Express and AIza AI Studio keys."""
+    """Returns list of (endpoint_label, model_name, url) supporting Gemini 3 + 2.5 across both AQ. Vertex Express and AIza AI Studio keys."""
     if not GEMINI_API_KEY:
         return []
 
-    default_models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"]
+    default_models = [
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+    ]
     models = []
     if GEMINI_MODEL:
         models.append(GEMINI_MODEL)
@@ -1872,14 +1879,17 @@ def _build_gemini_targets() -> list[tuple[str, str, str]]:
         if m not in models:
             models.append(m)
 
-    vertex_targets = [
-        (
-            "Vertex",
-            m,
-            f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent?key={quote(GEMINI_API_KEY)}",
+    vertex_targets = []
+    for m in models:
+        ver_path = "v1beta1" if "preview" in m else "v1"
+        vertex_targets.append(
+            (
+                "Vertex",
+                m,
+                f"https://aiplatform.googleapis.com/{ver_path}/publishers/google/models/{m}:generateContent?key={quote(GEMINI_API_KEY)}",
+            )
         )
-        for m in models
-    ]
+
     studio_targets = [
         (
             "AIStudio",
@@ -1892,6 +1902,31 @@ def _build_gemini_targets() -> list[tuple[str, str, str]]:
     if GEMINI_API_KEY.startswith("AQ."):
         return vertex_targets + studio_targets[:2]
     return studio_targets + vertex_targets[:1]
+
+
+def _is_gemini_region_error(status_code: int, err_body: str) -> bool:
+    low = (err_body or "").lower()
+    return status_code in (400, 403) and any(
+        k in low
+        for k in (
+            "location is not supported",
+            "user location",
+            "not available in your country",
+            "region is not supported",
+            "failed_precondition",
+        )
+    )
+
+
+def _extract_gemini_text_from_response(resp_json: dict) -> str:
+    cands = resp_json.get("candidates") or []
+    if not cands:
+        return ""
+    c_parts = (cands[0].get("content") or {}).get("parts") or []
+    texts = [str(p.get("text") or "") for p in c_parts if p.get("text") and not p.get("thought")]
+    if not texts:
+        texts = [str(p.get("text") or "") for p in c_parts if p.get("text")]
+    return "\n".join(texts).strip()
 
 
 def _extract_json_from_text(raw_text: str) -> dict | None:
@@ -1921,8 +1956,8 @@ def _call_gemini_generate_sync(
     mime_type: str = "image/jpeg",
     timeout: int = 20,
 ) -> tuple[dict | None, str]:
-    """Calls Gemini REST API (0MB extra library). Returns (parsed_json_or_text_dict, debug_status)."""
-    global gemini_last_ok_model
+    """Calls Gemini REST API with automatic Cloudflare WARP bypass for Myanmar/restricted regions."""
+    global gemini_last_ok_model, gemini_force_warp
 
     if not GEMINI_API_KEY:
         return None, "GEMINI_API_KEY မထည့်ရသေးပါ"
@@ -1935,61 +1970,76 @@ def _call_gemini_generate_sync(
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
             "temperature": 0.1,
-            "maxOutputTokens": 400,
+            "maxOutputTokens": 450,
             "responseMimeType": "application/json",
         },
     }
 
     targets = _build_gemini_targets()
     errors: list[str] = []
-    tried_warp = False
+    vertex_api_disabled = False
+
+    # Myanmar / Region-restricted IP တွေအတွက် WARP ကို အလိုအလျောက် (သို့ GEMINI_USE_WARP=1 ဆို အမြဲ) သုံးမည်
+    use_warp_now = (GEMINI_USE_WARP in ("1", "true", "yes", "on")) or gemini_force_warp
     active_proxies = None
+    via_warp = False
+    if use_warp_now and GEMINI_USE_WARP not in ("0", "false", "no", "off"):
+        yt_proxy, _ = get_youtube_proxy(auto_start=True)
+        if yt_proxy:
+            active_proxies = {"http": yt_proxy, "https": yt_proxy}
+            via_warp = True
+
+    def _try_enable_warp() -> bool:
+        nonlocal active_proxies, via_warp
+        global gemini_force_warp
+        if via_warp or GEMINI_USE_WARP in ("0", "false", "no", "off"):
+            return False
+        yt_proxy, _ = get_youtube_proxy(auto_start=True)
+        if yt_proxy:
+            active_proxies = {"http": yt_proxy, "https": yt_proxy}
+            via_warp = True
+            gemini_force_warp = True
+            return True
+        return False
 
     for ep_label, model_name, url in targets:
-        try:
-            resp = requests.post(url, json=payload, timeout=timeout, proxies=active_proxies)
-            if resp.status_code == 200:
-                data = resp.json()
-                cands = data.get("candidates") or []
-                out_text = ""
-                if cands:
-                    c_parts = (cands[0].get("content") or {}).get("parts") or []
-                    out_text = "\n".join(str(p.get("text") or "") for p in c_parts if p.get("text")).strip()
-                if out_text:
-                    gemini_last_ok_model = f"{ep_label}:{model_name}"
-                    parsed = _extract_json_from_text(out_text)
-                    if parsed is not None:
-                        return parsed, f"OK ({ep_label}:{model_name})"
-                    return {"raw_text": out_text}, f"OK-Text ({ep_label}:{model_name})"
-                errors.append(f"[{ep_label}:{model_name}] Empty candidate")
-                continue
+        if ep_label == "Vertex" and vertex_api_disabled:
+            continue
 
-            err_body = (resp.text or "").strip().replace("\n", " ")[:180]
-            errors.append(f"[{ep_label}:{model_name}] HTTP {resp.status_code}: {err_body}")
+        for pass_idx in range(2):
+            try:
+                resp = requests.post(url, json=payload, timeout=timeout, proxies=active_proxies)
+                if resp.status_code == 200:
+                    out_text = _extract_gemini_text_from_response(resp.json())
+                    if out_text:
+                        suffix = "+WARP" if via_warp else ""
+                        gemini_last_ok_model = f"{ep_label}:{model_name}{suffix}"
+                        parsed = _extract_json_from_text(out_text)
+                        if parsed is not None:
+                            return parsed, f"OK ({ep_label}:{model_name}{suffix})"
+                        return {"raw_text": out_text}, f"OK-Text ({ep_label}:{model_name}{suffix})"
+                    errors.append(f"[{ep_label}:{model_name}] Empty candidate")
+                    break
 
-            # Region block ဖြစ်ရင် Cloudflare WARP Proxy နဲ့ တစ်ခါပြန်စမ်းမည်
-            if resp.status_code in (400, 403) and "location is not supported" in err_body.lower() and not tried_warp:
-                tried_warp = True
-                yt_proxy, _ = get_youtube_proxy(auto_start=True)
-                if yt_proxy:
-                    active_proxies = {"http": yt_proxy, "https": yt_proxy}
-                    try:
-                        resp2 = requests.post(url, json=payload, timeout=timeout, proxies=active_proxies)
-                        if resp2.status_code == 200:
-                            data2 = resp2.json()
-                            cands2 = data2.get("candidates") or []
-                            out2 = ""
-                            if cands2:
-                                c_parts2 = (cands2[0].get("content") or {}).get("parts") or []
-                                out2 = "\n".join(str(p.get("text") or "") for p in c_parts2 if p.get("text")).strip()
-                            if out2:
-                                gemini_last_ok_model = f"{ep_label}:{model_name}+WARP"
-                                parsed2 = _extract_json_from_text(out2)
-                                return (parsed2 if parsed2 is not None else {"raw_text": out2}), f"OK ({ep_label}:{model_name}+WARP)"
-                    except Exception as we:
-                        errors.append(f"[WARP retry] {str(we)[:90]}")
-        except Exception as e:
-            errors.append(f"[{ep_label}:{model_name}] {str(e)[:120]}")
+                err_body = (resp.text or "").strip().replace("\n", " ")[:220]
+
+                # Myanmar / unsupported region block -> switch to Cloudflare WARP and retry immediately
+                if pass_idx == 0 and _is_gemini_region_error(resp.status_code, err_body) and _try_enable_warp():
+                    continue
+
+                errors.append(f"[{ep_label}:{model_name}] HTTP {resp.status_code}: {err_body}")
+
+                # Vertex API disabled in GCP project -> skip remaining Vertex models immediately
+                if ep_label == "Vertex" and resp.status_code == 403 and (
+                    "has not been used in project" in err_body.lower() or "it is disabled" in err_body.lower()
+                ):
+                    vertex_api_disabled = True
+                break
+            except Exception as e:
+                if pass_idx == 0 and _try_enable_warp():
+                    continue
+                errors.append(f"[{ep_label}:{model_name}] {str(e)[:120]}")
+                break
 
     return None, " | ".join(errors[:2]) or "Gemini request failed"
 
@@ -4039,6 +4089,90 @@ async def handle_lyrics_cmd(message: Message):
     )
 
 
+def _update_env_file_sync(key_name: str, key_val: str) -> bool:
+    env_path = ".env"
+    try:
+        lines_out = []
+        if os.path.exists(env_path):
+            with open(env_path, "r", encoding="utf-8", errors="ignore") as f:
+                for ln in f:
+                    if not ln.startswith(f"{key_name}="):
+                        lines_out.append(ln.rstrip("\n"))
+        if key_val:
+            lines_out.append(f"{key_name}={key_val}")
+        with open(env_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines_out).rstrip() + "\n")
+        return True
+    except Exception as e:
+        print(f"[Env Update Error]: {e}")
+        return False
+
+
+@dp.message(Command("setgemini"))
+async def handle_setgemini_cmd(message: Message):
+    global GEMINI_API_KEY, gemini_last_ok_model, gemini_force_warp
+    if not message.from_user or message.from_user.id not in OWNER_IDS:
+        return
+
+    parts = (message.text or "").split(None, 1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.reply(
+            "🔑 <b>Telegram ကနေ Gemini API Key လဲနည်း</b>\n\n"
+            "<code>/setgemini YOUR_API_KEY</code> လို့ ပို့လိုက်ရုံနဲ့ VPS Restart မလိုဘဲ ချက်ချင်းပြောင်းပေးပါမယ်။\n"
+            "• AI Studio (<code>AIza...</code>) ရော Vertex Express (<code>AQ....</code>) ပါ ၂ မျိုးလုံး ရပါတယ်။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    new_key = parts[1].strip()
+    GEMINI_API_KEY = new_key
+    gemini_last_ok_model = ""
+    gemini_force_warp = False
+    saved = await asyncio.to_thread(_update_env_file_sync, "GEMINI_API_KEY", new_key)
+    try:
+        await bot.delete_message(message.chat.id, message.message_id)
+    except Exception:
+        pass
+    await bot.send_message(
+        message.chat.id,
+        f"✅ <b>Gemini API Key အသစ် ပြောင်းပြီးပါပြီ!</b>\n"
+        f"• Key Type: <code>{html.escape(get_gemini_key_kind())}</code>\n"
+        f"• .env Save: {'✅ Saved' if saved else '⚠️ RAM Only'}\n\n"
+        f"👉 <code>/aicheck</code> ပို့ပြီး ချက်ချင်း စမ်းစစ်ကြည့်ပါ။",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@dp.message(Command("setmodel"))
+async def handle_setmodel_cmd(message: Message):
+    global GEMINI_MODEL, gemini_last_ok_model
+    if not message.from_user or message.from_user.id not in OWNER_IDS:
+        return
+
+    parts = (message.text or "").split(None, 1)
+    if len(parts) < 2 or not parts[1].strip():
+        cur_m = GEMINI_MODEL or "Auto (gemini-3-flash-preview → 2.5-flash)"
+        await message.reply(
+            f"🤖 <b>လက်ရှိ Gemini Model:</b> <code>{html.escape(cur_m)}</code>\n\n"
+            f"• Model ပြောင်းရန်: <code>/setmodel gemini-3-flash-preview</code> (သို့ <code>gemini-2.5-flash</code>)\n"
+            f"• Auto ပြန်ထားရန်: <code>/setmodel auto</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    val = parts[1].strip()
+    if val.lower() in ("auto", "default", "reset"):
+        GEMINI_MODEL = ""
+        await asyncio.to_thread(_update_env_file_sync, "GEMINI_MODEL", "")
+        gemini_last_ok_model = ""
+        await message.reply("✅ Gemini Model ကို <b>Auto (Gemini 3 Flash → 2.5 Flash)</b> ပြန်ထားလိုက်ပါပြီ!", parse_mode=ParseMode.HTML)
+    else:
+        GEMINI_MODEL = val
+        await asyncio.to_thread(_update_env_file_sync, "GEMINI_MODEL", val)
+        gemini_last_ok_model = ""
+        await message.reply(f"✅ Gemini Model ကို <code>{html.escape(val)}</code> ပြောင်းလိုက်ပါပြီ! <code>/aicheck</code> နဲ့ စမ်းကြည့်ပါ။", parse_mode=ParseMode.HTML)
+
+
 @dp.message(Command("aicheck"))
 async def handle_aicheck_cmd(message: Message):
     if not message.from_user or message.from_user.id not in OWNER_IDS:
@@ -4047,7 +4181,7 @@ async def handle_aicheck_cmd(message: Message):
     if not GEMINI_API_KEY:
         await message.reply(
             "⚠️ <code>GEMINI_API_KEY</code> မထည့်ရသေးပါ!\n\n"
-            "VPS <code>/opt/mm-video-saver/.env</code> ထဲမှာ <code>GEMINI_API_KEY=your_key</code> ထည့်ပြီး Bot ကို Restart ချပေးပါ။",
+            "<code>/setgemini YOUR_API_KEY</code> လို့ ဒီ Chat ထဲ တိုက်ရိုက်ပို့ပြီး ချိတ်ဆက်နိုင်ပါတယ်။",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -4059,7 +4193,7 @@ async def handle_aicheck_cmd(message: Message):
         parsed, dbg = _call_gemini_generate_sync(
             'Identify the Myanmar song for lyric "ငါကမင်းရဲ့ ဘဝမှာ အစားထိုး ခဏပါပဲ". '
             'Return JSON: {"found": true, "title": "...", "artist": "..."}',
-            timeout=15,
+            timeout=20,
         )
         ms = int((time.time() - t0) * 1000)
         return parsed, dbg, ms
@@ -4071,6 +4205,7 @@ async def handle_aicheck_cmd(message: Message):
             f"✅ <b>Gemini AI ချိတ်ဆက်မှု အောင်မြင်ပါတယ်!</b>\n\n"
             f"• Key Type: <code>{html.escape(get_gemini_key_kind())}</code>\n"
             f"• Result: <code>{html.escape(dbg)}</code>\n"
+            f"• Region Bypass (WARP): <code>{html.escape(GEMINI_USE_WARP)} (active={gemini_force_warp})</code>\n"
             f"• Latency: <b>{ms} ms</b>\n"
             f"• Test Output: <code>{html.escape(sample)}</code>",
             message.chat.id,
@@ -4078,14 +4213,29 @@ async def handle_aicheck_cmd(message: Message):
             parse_mode=ParseMode.HTML,
         )
     else:
+        extra_tip = ""
+        m_proj = re.search(r"project\s+(\d+)", dbg)
+        if m_proj and ("disabled" in dbg.lower() or "has not been used" in dbg.lower()):
+            proj_num = m_proj.group(1)
+            extra_tip = (
+                f"\n\n🔧 <b>ဖြေရှင်းနည်း ၁ (လက်ရှိ AQ. Key ဖွင့်ရန်):</b>\n"
+                f"https://console.cloud.google.com/apis/library/aiplatform.googleapis.com?project={proj_num} ကို ဖွင့်ပြီး <b>Enable</b> နှိပ်ပါ။\n\n"
+                f"🔧 <b>ဖြေရှင်းနည်း ၂ (ပိုလွယ် — Free AI Studio Key):</b>\n"
+                f"https://aistudio.google.com/apikey မှာ <code>AIza...</code> Key ထုတ်ပြီး <code>/setgemini AIza...</code> ပို့လိုက်ပါ (မြန်မာ Region Block ဖြစ်ရင် Bot က WARP နဲ့ အလိုအလျောက် ကျော်ပေးပါမယ်)။"
+            )
+        else:
+            extra_tip = (
+                "\n\n💡 စစ်ဆေးရန်: <code>/setgemini AIza...</code> နဲ့ AI Studio Key ပြောင်းစမ်းကြည့်ပါ။"
+            )
+
         await safe_edit_text(
             f"❌ <b>Gemini AI ချိတ်ဆက်မှု မအောင်မြင်ပါ</b>\n\n"
             f"• Key Type: <code>{html.escape(get_gemini_key_kind())}</code>\n"
-            f"• Error: <code>{html.escape(dbg[:380])}</code>\n\n"
-            f"💡 စစ်ဆေးရန်: Key သက်တမ်း / Quota / Billing သို့မဟုတ် AI Studio မှ <code>AIza...</code> Key အသစ် ပြန်ထုတ်ကြည့်ပါ။",
+            f"• Error: <code>{html.escape(dbg[:360])}</code>{extra_tip}",
             message.chat.id,
             status_msg.message_id,
             parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
         )
 
 
@@ -5960,6 +6110,8 @@ async def setup_bot_commands():
         BotCommand(command="stats", description="VPS + Bot အခြေအနေ စစ်ရန် (Owner)"),
         BotCommand(command="ytcheck", description="YouTube + WARP စစ်ရန် (Owner)"),
         BotCommand(command="aicheck", description="Gemini AI ချိတ်ဆက်မှု စစ်ရန် (Owner)"),
+        BotCommand(command="setgemini", description="Gemini API Key အသစ်လဲရန် (Owner)"),
+        BotCommand(command="setmodel", description="Gemini Model ပြောင်းရန် (Owner)"),
         BotCommand(command="setcookies", description="Cookies အသစ်လဲရန် (Owner)"),
         BotCommand(command="update", description="yt-dlp Update တင်ရန် (Owner)"),
         BotCommand(command="broadcast", description="User အားလုံးဆီ စာပို့ရန် (Owner)"),
