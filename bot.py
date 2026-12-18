@@ -1989,6 +1989,7 @@ def _call_gemini_generate_sync(
     use_search: bool = False,
     as_json: bool = True,
     max_tokens: int = 2048,
+    thinking_budget: int | None = None,
     timeout: int = 24,
 ) -> tuple[dict | None, str]:
     """Calls Gemini REST API (Text / Image / Audio + optional Google Search Grounding) with automatic WARP bypass."""
@@ -2003,13 +2004,15 @@ def _call_gemini_generate_sync(
     if audio_b64:
         parts.append({"inlineData": {"mimeType": audio_mime_type, "data": audio_b64}})
 
-    def _build_payload(with_search: bool) -> dict:
+    def _build_payload(with_search: bool, use_thinking_cfg: bool = True) -> dict:
         gen_cfg: dict = {
             "temperature": 0.1,
             "maxOutputTokens": max_tokens,
         }
         if as_json and not with_search:
             gen_cfg["responseMimeType"] = "application/json"
+        if use_thinking_cfg and thinking_budget is not None:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": int(thinking_budget)}
         pl: dict = {
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": gen_cfg,
@@ -2051,9 +2054,10 @@ def _call_gemini_generate_sync(
             continue
 
         for with_search in search_modes:
-            payload = _build_payload(with_search)
+            use_think_cfg = thinking_budget is not None
+            payload = _build_payload(with_search, use_thinking_cfg=use_think_cfg)
             should_try_without_search = False
-            for pass_idx in range(2):
+            for pass_idx in range(3):
                 try:
                     resp = requests.post(url, json=payload, timeout=timeout, proxies=active_proxies)
                     if resp.status_code == 200:
@@ -2073,6 +2077,12 @@ def _call_gemini_generate_sync(
                     err_body = (resp.text or "").strip().replace("\n", " ")[:220]
 
                     if pass_idx == 0 and _is_gemini_region_error(resp.status_code, err_body) and _try_enable_warp():
+                        continue
+
+                    # If thinkingConfig isn't supported by a model/endpoint, strip it and retry immediately
+                    if use_think_cfg and resp.status_code == 400 and "thinking" in err_body.lower():
+                        use_think_cfg = False
+                        payload = _build_payload(with_search, use_thinking_cfg=False)
                         continue
 
                     # If google_search tool isn't supported on this model/tier, retry same target without tool
@@ -3297,7 +3307,7 @@ def _extract_lyrics_from_description(desc: str) -> str | None:
 
     text = desc.replace("\r\n", "\n").replace("\r", "\n")
 
-    m_start = re.search(r"(?:^|\n)\s*(?:lyrics|song\s+lyrics|သီချင်းစာသား|စာသား)\s*[:：\-—]*\s*\n", text, flags=re.IGNORECASE)
+    m_start = re.search(r"(?:^|\n)[\s\[\(🎵🎶📜✨*_-]*(?:lyrics|song\s+lyrics|သီချင်းစာသား|စာသား)[\]\)\s:：\-—=*]*\n", text, flags=re.IGNORECASE)
     if m_start:
         text = text[m_start.end():]
 
@@ -3547,22 +3557,22 @@ def _download_audio_for_transcription_sync(url: str, file_prefix: str) -> str | 
             "420",
             "-vn",
             "-af",
-            "highpass=f=80,dynaudnorm=f=150:g=15",
+            "highpass=f=85,dynaudnorm=f=150:g=12",
             "-ac",
             "1",
             "-ar",
-            "22050",
+            "44100",
             "-c:a",
             "libmp3lame",
             "-b:a",
-            "56k",
+            "96k",
             "-threads",
             "1",
             out_mp3,
         ],
-        timeout=70,
+        timeout=75,
     )
-    if ok and os.path.exists(out_mp3) and os.path.getsize(out_mp3) <= 5 * 1024 * 1024:
+    if ok and os.path.exists(out_mp3) and os.path.getsize(out_mp3) <= 8 * 1024 * 1024:
         return out_mp3
     return None
 
@@ -3577,12 +3587,14 @@ def _transcribe_lyrics_from_audio_sync(audio_path: str, mime_type: str = "audio/
     hint_part = f"Song reference title: {song_hint[:100]}\n" if song_hint else ""
     prompt = (
         f"{hint_part}"
-        "Listen carefully to this entire song audio from beginning to end and transcribe ALL sung lyrics faithfully.\n"
+        "Listen carefully to the ENTIRE song audio from 0:00 to the very last second and transcribe EVERY SINGLE LINE of sung lyrics completely.\n"
         "Strict rules:\n"
-        "1. Write Burmese lyrics in accurate, natural Myanmar Unicode spelling (and English/other parts in their original language).\n"
-        "2. Group lyrics cleanly into verses and choruses separated by a single blank line.\n"
-        "3. Output ONLY the clean song lyrics — NO intro sentence, NO commentary, NO timestamps, NO chords, NO markdown formatting.\n"
-        "4. If the audio is purely instrumental with no vocals/singing, output exactly: NO_VOCALS"
+        "1. NEVER stop early, NEVER summarize, and NEVER omit repeated choruses or ending verses — include the complete song from start to finish.\n"
+        "2. Write Burmese lyrics in accurate, natural Myanmar Unicode spelling with clean phrase spacing (for example: 'အရင်လူကို ပိုပြီးချစ်ပါကွယ်'), and keep English/other parts in their original language.\n"
+        "3. Pay close attention to real Myanmar song vocabulary and poetic meaning so words make natural emotional/grammatical sense (avoid phonetic nonsense), and keep repeated chorus lines consistent.\n"
+        "4. Group lyrics neatly into verses and choruses separated by a single blank line.\n"
+        "5. Output ONLY the clean song lyrics — NO intro sentence, NO commentary, NO timestamps, NO chords, NO markdown formatting.\n"
+        "6. If the audio is purely instrumental with no vocals/singing, output exactly: NO_VOCALS"
     )
     parsed, dbg = _call_gemini_generate_sync(
         prompt,
@@ -3590,8 +3602,9 @@ def _transcribe_lyrics_from_audio_sync(audio_path: str, mime_type: str = "audio/
         audio_mime_type=mime_type,
         use_search=False,
         as_json=False,
-        max_tokens=4096,
-        timeout=65,
+        max_tokens=8192,
+        thinking_budget=512,
+        timeout=85,
     )
     if not isinstance(parsed, dict):
         return None, dbg
@@ -3816,9 +3829,9 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
         async with extract_semaphore:
             yt_matches = await asyncio.to_thread(
                 _search_music_candidates_sync,
-                [f"{clean_q} official lyrics", f"{clean_q} song"],
+                [f"{clean_q} official lyrics", f"{clean_q} lyrics", f"{clean_q} သီချင်းစာသား"],
                 clean_q,
-                3,
+                4,
             )
             top_yt = yt_matches[0] if yt_matches else None
             top_url = top_yt["url"] if top_yt else ""
@@ -3836,17 +3849,41 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
                 title = lrc_res.get("title") or title
                 artist = lrc_res.get("artist") or artist
 
-            # Step 2: YouTube subtitles & description (strong for Burmese songs)
-            if not lyrics_text and top_url:
-                yt_info, yt_lyrics, _ = await asyncio.to_thread(_fetch_youtube_info_and_lyrics_sync, top_url)
-                if isinstance(yt_info, dict):
-                    if yt_info.get("title"):
-                        title = clean_media_title(yt_info.get("title")) or title
-                    ch = str(yt_info.get("uploader") or yt_info.get("channel") or "").strip()
-                    if ch and ch.lower() != "unknown" and not artist:
-                        artist = ch[:60]
-                if yt_lyrics:
-                    lyrics_text = yt_lyrics
+            # Step 2: Check top 3 YouTube videos in parallel for exact human-typed subtitles / description lyrics
+            if not lyrics_text and yt_matches:
+                def _scan_top_yt_lyrics_sync(urls: list[str]):
+                    with ThreadPoolExecutor(max_workers=len(urls)) as pool:
+                        futs = [pool.submit(_fetch_youtube_info_and_lyrics_sync, u) for u in urls]
+                        res_list = []
+                        for fut in futs:
+                            try:
+                                res_list.append(fut.result(timeout=18))
+                            except Exception:
+                                res_list.append((None, None, ""))
+                        return res_list
+
+                cand_urls = [it["url"] for it in yt_matches[:3] if it.get("url")]
+                scanned = await asyncio.to_thread(_scan_top_yt_lyrics_sync, cand_urls)
+                # Populate clean title/artist from #1 video metadata
+                if scanned and isinstance(scanned[0][0], dict):
+                    yt_info0 = scanned[0][0]
+                    if yt_info0.get("title"):
+                        title = clean_media_title(yt_info0.get("title")) or title
+                    ch0 = str(yt_info0.get("uploader") or yt_info0.get("channel") or "").strip()
+                    if ch0 and ch0.lower() != "unknown" and not artist:
+                        artist = ch0[:60]
+                # Pick first valid subtitle or description lyrics across the top 3 matches (preferring subtitles over description)
+                best_sub = None
+                best_desc = None
+                for _, lyr_cand, src_tag in scanned:
+                    if not lyr_cand:
+                        continue
+                    if src_tag == "subtitles" and not best_sub:
+                        best_sub = lyr_cand
+                    elif not best_desc:
+                        best_desc = lyr_cand
+                if best_sub or best_desc:
+                    lyrics_text = best_sub or best_desc
 
             # Step 3: Retry LRCLIB with YouTube's official cleaned title
             if not lyrics_text and title and title.lower() != clean_q.lower():
@@ -4662,15 +4699,15 @@ async def run_media_tool_job(
                         "420",
                         "-vn",
                         "-af",
-                        "highpass=f=80,dynaudnorm=f=150:g=15",
+                        "highpass=f=85,dynaudnorm=f=150:g=12",
                         "-ac",
                         "1",
                         "-ar",
-                        "22050",
+                        "44100",
                         "-c:a",
                         "libmp3lame",
                         "-b:a",
-                        "56k",
+                        "96k",
                         "-threads",
                         "1",
                         tr_mp3,
