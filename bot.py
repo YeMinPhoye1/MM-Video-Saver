@@ -13,6 +13,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
@@ -1949,6 +1950,28 @@ def _extract_json_from_text(raw_text: str) -> dict | None:
             return obj if isinstance(obj, dict) else None
         except Exception:
             pass
+
+    # Salvage fields from truncated JSON (e.g., when a thinking model hits token cap mid-JSON)
+    salvaged: dict = {}
+    for key in ("title", "artist", "heard_text", "hook_phrase", "lyrics_excerpt", "search_query", "input_type"):
+        km = re.search(rf'"{key}"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|$)', txt)
+        if km:
+            val = km.group(1).replace('\\"', '"').replace("\\n", " ").strip()
+            if val:
+                salvaged[key] = val
+    for arr_key in ("search_queries", "heard_lines"):
+        am = re.search(rf'"{arr_key}"\s*:\s*\[([^\]]*)', txt)
+        if am:
+            vals = [
+                v.replace('\\"', '"').strip()
+                for v in re.findall(r'"((?:[^"\\]|\\.)+)"', am.group(1))
+                if v.strip()
+            ]
+            if vals:
+                salvaged[arr_key] = vals
+    if salvaged:
+        salvaged["found"] = bool(salvaged.get("title") or salvaged.get("hook_phrase") or salvaged.get("heard_text"))
+        return salvaged
     return None
 
 
@@ -1976,7 +1999,7 @@ def _call_gemini_generate_sync(
     def _build_payload(with_search: bool) -> dict:
         gen_cfg: dict = {
             "temperature": 0.1,
-            "maxOutputTokens": 700,
+            "maxOutputTokens": 2048,
         }
         if not with_search:
             gen_cfg["responseMimeType"] = "application/json"
@@ -2180,45 +2203,68 @@ def _score_music_youtube_item(item: dict, hint_tokens: list[str]) -> int:
     return score
 
 
+def _verify_artist_against_yt(artist: str, yt_results: list[dict]) -> str:
+    """Suppress hallucinated artist names that don't appear in any of the top YouTube matches."""
+    if not artist or not yt_results:
+        return artist
+    a_tokens = [t.lower() for t in re.split(r"[\s\-&,/()]+", artist) if len(t.strip()) >= 2]
+    if not a_tokens:
+        return ""
+    top_blob = " ".join(f"{it.get('title', '')} {it.get('channel', '')}" for it in yt_results[:4]).lower()
+    if any(tok in top_blob for tok in a_tokens):
+        return artist
+    return ""
+
+
 def _search_music_candidates_sync(queries: list[str], hint_text: str = "", max_results: int = 5) -> list[dict]:
-    """Runs ranked music queries on YouTube, filtering out non-music junk (obituaries, long walking tours, etc.)."""
+    """Runs up to 3 diverse YouTube queries in parallel, filters out non-music junk, and ranks true songs on top."""
     dedup_queries: list[str] = []
     for q in queries:
         qn = re.sub(r"\s+", " ", (q or "").strip())
         if len(qn) >= 2 and qn.lower() not in [x.lower() for x in dedup_queries]:
             dedup_queries.append(qn[:120])
 
+    top_queries = dedup_queries[:3]
+    if not top_queries:
+        return []
+
     hint_tokens = [
         t.lower()
         for t in re.split(r"[\s\-–—,|/()\[\]\"'“”]+", hint_text or "")
         if len(t.strip()) >= 2
-    ][:10]
+    ][:12]
 
-    seen_urls: set[str] = set()
-    scored_pool: list[tuple[int, dict]] = []
+    query_batches: list[list[dict]] = []
+    if len(top_queries) == 1:
+        query_batches.append(_search_youtube_sync(top_queries[0], max_results=6))
+    else:
+        with ThreadPoolExecutor(max_workers=len(top_queries)) as pool:
+            futs = [pool.submit(_search_youtube_sync, q, 6) for q in top_queries]
+            for fut in futs:
+                try:
+                    query_batches.append(fut.result(timeout=16) or [])
+                except Exception:
+                    query_batches.append([])
 
-    for idx_q, q in enumerate(dedup_queries[:3]):
-        items = _search_youtube_sync(q, max_results=6)
-        good_in_this_query = 0
-        for item in items:
+    seen_urls: dict[str, tuple[int, dict]] = {}
+    for idx_q, items in enumerate(query_batches):
+        for rank_in_q, item in enumerate(items):
             u = item.get("url") or ""
-            if not u or u in seen_urls:
+            if not u:
                 continue
-            seen_urls.add(u)
             sc = _score_music_youtube_item(item, hint_tokens)
-            # Slight preference for earlier (more specific) queries
-            sc += max(0, (2 - idx_q) * 5)
-            scored_pool.append((sc, item))
-            if sc >= 20:
-                good_in_this_query += 1
-        # If first query already yielded strong music matches, no need to burn extra latency
-        if idx_q == 0 and good_in_this_query >= 2:
-            break
+            sc += max(0, (2 - idx_q) * 4) + max(0, (4 - rank_in_q) * 3)
+            if u in seen_urls:
+                # Appearing across multiple independent queries is a strong signal it's the real song!
+                prev_sc, prev_item = seen_urls[u]
+                seen_urls[u] = (max(prev_sc, sc) + 25, prev_item)
+            else:
+                seen_urls[u] = (sc, item)
 
-    if not scored_pool:
+    if not seen_urls:
         return []
 
-    scored_pool.sort(key=lambda x: x[0], reverse=True)
+    scored_pool = sorted(seen_urls.values(), key=lambda x: x[0], reverse=True)
     clean_only = [it for sc, it in scored_pool if sc > -50]
     if clean_only:
         return clean_only[:max_results]
@@ -2233,15 +2279,15 @@ def _identify_song_from_lyrics_sync(lyrics_text: str) -> dict:
     queries: list[str] = []
     source = "YouTube Lyrics"
 
-    # 1) Gemini AI with Google Search Grounding (verifies real Burmese & international songs)
+    # 1) Gemini AI (with optional Google Search Grounding)
     if GEMINI_API_KEY:
         prompt = (
             "You are a Myanmar/Burmese and international music identification expert. "
-            "Use Google Search to verify the EXACT song title and real singer/artist for the lyrics below. "
-            "CRITICAL: Do NOT guess or invent an artist name if you cannot verify it — leave artist as empty string \"\" if unsure. "
-            "Return ONLY a JSON object with these keys:\n"
-            '{"found": true/false, "title": "exact song title", "artist": "verified artist or empty string", '
-            '"search_queries": ["best YouTube music search query 1", "fallback lyrics query 2"]}\n\n'
+            "Identify the song title and singer for the lyrics below. "
+            "CRITICAL: Do NOT guess or invent an artist name if you are not 100% certain — set artist to \"\" if unsure. "
+            "Return ONLY a JSON object:\n"
+            '{"found": true/false, "title": "song title", "artist": "verified artist or empty string", '
+            '"search_queries": ["song title + lyrics", "key lyric line + song"]}\n\n'
             f"Lyrics:\n{clean_lyrics}"
         )
         parsed, ai_debug = _call_gemini_generate_sync(prompt, use_search=True, timeout=22)
@@ -2268,19 +2314,23 @@ def _identify_song_from_lyrics_sync(lyrics_text: str) -> dict:
             queries.append(f"{artist} - {title}" if artist else f"{title} song")
             source = "LRCLIB"
 
+    # Build balanced queries: raw lyrics + title-only (immune to hallucinated artist) + title+artist
+    final_queries: list[str] = []
+    final_queries.append(f"{clean_lyrics[:85]} lyrics")
+    if title:
+        final_queries.append(f"{title} official lyrics")
     if title and artist:
-        queries.insert(0, f"{artist} - {title} official")
-    elif title:
-        queries.insert(0, f"{title} song lyrics")
-    queries.append(f"{clean_lyrics[:85]} lyrics")
+        final_queries.append(f"{artist} - {title}")
+    final_queries.extend(queries)
 
-    hint = f"{title} {artist} {clean_lyrics[:60]}"
-    yt_results = _search_music_candidates_sync(queries, hint_text=hint, max_results=5)
+    hint = f"{title} {clean_lyrics[:80]}"
+    yt_results = _search_music_candidates_sync(final_queries, hint_text=hint, max_results=5)
+    verified_artist = _verify_artist_against_yt(artist, yt_results)
 
     return {
         "title": title,
-        "artist": artist,
-        "search_query": queries[0] if queries else "",
+        "artist": verified_artist,
+        "search_query": final_queries[0] if final_queries else "",
         "source": source,
         "ai_debug": ai_debug,
         "yt_results": yt_results,
@@ -2295,12 +2345,11 @@ def _identify_song_from_image_sync(image_path: str) -> dict:
         "Read the text in this image carefully (it may be a Burmese/Myanmar or English song lyric card, "
         "music player screenshot, or video screenshot with lyrics on screen). "
         "Extract the song title, artist/singer name, and a short key lyric line if visible. "
-        "If only lyrics are shown without a title, use Google Search to identify the exact verified song title and artist. "
-        "Never guess an artist name if unsure (leave artist empty \"\"). "
-        "Return ONLY a JSON object with these keys:\n"
+        "Never guess an artist name if not visible or not 100% certain (leave artist empty \"\"). "
+        "Return ONLY a JSON object:\n"
         '{"found": true/false, "title": "song title", "artist": "artist/singer name or empty", '
         '"lyrics_excerpt": "1 short key line of lyrics read from image", '
-        '"search_queries": ["best YouTube music query 1", "fallback query 2"]}'
+        '"search_queries": ["artist + title official", "key lyric line lyrics"]}'
     )
     parsed, ai_debug = _call_gemini_generate_sync(
         prompt,
@@ -2319,8 +2368,10 @@ def _identify_song_from_image_sync(image_path: str) -> dict:
 
     if title and artist:
         queries.append(f"{artist} - {title}")
-    elif title:
-        queries.append(f"{title} song")
+    if title:
+        queries.append(f"{title} lyrics")
+    if lyrics_excerpt:
+        queries.append(f"{lyrics_excerpt[:80]} lyrics")
 
     raw_qs = parsed.get("search_queries") or []
     if isinstance(raw_qs, list):
@@ -2330,15 +2381,14 @@ def _identify_song_from_image_sync(image_path: str) -> dict:
     sq_single = str(parsed.get("search_query") or "").strip()
     if sq_single:
         queries.append(sq_single)
-    if lyrics_excerpt:
-        queries.append(f"{lyrics_excerpt[:80]} lyrics")
 
     yt_results = _search_music_candidates_sync(queries, hint_text=f"{title} {artist} {lyrics_excerpt}", max_results=5) if queries else []
+    verified_artist = _verify_artist_against_yt(artist, yt_results)
 
     return {
         "found": bool(parsed.get("found") or title or yt_results),
         "title": title,
-        "artist": artist,
+        "artist": verified_artist,
         "lyrics_excerpt": lyrics_excerpt,
         "search_query": queries[0] if queries else "",
         "ai_debug": ai_debug,
@@ -2351,68 +2401,104 @@ def _identify_song_from_audio_sync(audio_path: str, mime_type: str = "audio/mp3"
         audio_b64 = base64.b64encode(f.read()).decode("ascii")
 
     prompt = (
-        "Listen carefully to the ENTIRE audio clip from start to finish (do not stop at the first line!). "
-        "It is from a Telegram user searching for a song (especially Myanmar/Burmese or international songs). "
-        "The user may be singing, humming, reciting lyrics, speaking a song request, or recording a song.\n"
-        "Follow these steps strictly:\n"
-        "1. Carefully transcribe the lyrics/words you hear across the whole clip in accurate Burmese/English Unicode, "
-        "paying special attention to repeated chorus/hook phrases (these are often the song's title or main hook).\n"
-        "2. Use Google Search with the transcribed chorus/key lyric lines to verify the EXACT real song title "
-        "(including any English title it is officially known by) and the REAL verified singer/artist.\n"
-        "3. CRITICAL ANTI-HALLUCINATION RULE: Do NOT guess or invent an artist name if you are not 100% sure from search/knowledge. "
-        "If unsure of the artist, set artist to \"\" (empty string).\n"
-        "Return ONLY a JSON object with these keys:\n"
-        '{"found": true/false, "input_type": "speech|singing|music", '
-        '"heard_text": "most distinctive or repeated chorus lyric line heard", '
-        '"title": "verified exact song title or empty string", '
-        '"artist": "verified artist/singer name or empty string", '
-        '"search_queries": ["best YouTube music query (e.g. artist + title + song)", "chorus lyric line + lyrics/song"]}'
+        "Listen carefully to the ENTIRE audio clip from start to finish (do not stop at the first line). "
+        "The user is searching for a Myanmar/Burmese or international song by singing, humming, reciting lyrics, or speaking.\n"
+        "Tasks:\n"
+        "1. Transcribe the clearest lyric lines you hear across the whole clip in accurate Burmese/English Unicode, "
+        "especially any REPEATED chorus/hook phrase.\n"
+        "2. Set 'hook_phrase' to the most repeated or distinctive chorus phrase heard.\n"
+        "3. Identify 'title' and 'artist' ONLY if you are genuinely certain — NEVER guess random popular Burmese singers "
+        "(like G-Fatt, G-Latt, Sai Sai, etc.) if unsure; leave 'artist' as \"\" when unsure.\n"
+        "Return ONLY compact JSON:\n"
+        '{"found": true, "input_type": "speech|singing|music", '
+        '"hook_phrase": "repeated chorus or key phrase heard", '
+        '"heard_lines": ["line 1", "line 2"], '
+        '"title": "exact song title or empty", '
+        '"artist": "certain artist or empty", '
+        '"search_queries": ["chorus phrase lyrics", "song title official"]}'
     )
     parsed, ai_debug = _call_gemini_generate_sync(
         prompt,
         audio_b64=audio_b64,
         audio_mime_type=mime_type,
         use_search=True,
-        timeout=32,
+        timeout=35,
     )
     if not isinstance(parsed, dict):
         return {"found": False, "source": "Gemini AI Audio", "ai_debug": ai_debug, "yt_results": []}
 
     title = str(parsed.get("title") or "").strip()
     artist = str(parsed.get("artist") or "").strip()
-    heard_text = str(parsed.get("heard_text") or "").strip()
+    hook_phrase = str(parsed.get("hook_phrase") or "").strip()
+    heard_text = str(parsed.get("heard_text") or "").strip() or hook_phrase
+
+    heard_lines: list[str] = []
+    raw_lines = parsed.get("heard_lines") or []
+    if isinstance(raw_lines, list):
+        for ln in raw_lines:
+            if isinstance(ln, str) and ln.strip():
+                heard_lines.append(ln.strip())
+
+    # Fallback: if model returned plain text without JSON keys, rescue clean text as heard_text
+    raw_fallback = str(parsed.get("raw_text") or "").strip()
+    if not heard_text and heard_lines:
+        heard_text = heard_lines[0]
+    if not heard_text and not title and raw_fallback:
+        clean_raw = re.sub(r'[`{}\[\]"]', " ", raw_fallback)
+        clean_raw = re.sub(r"\s+", " ", clean_raw).strip()
+        if len(clean_raw) >= 4:
+            heard_text = clean_raw[:95]
+
+    # Build 3 diverse, high-accuracy YouTube queries (chorus-first so wrong guessed artist can't derail!)
     queries: list[str] = []
+    if hook_phrase:
+        queries.append(f"{hook_phrase[:85]} lyrics")
+    if title and artist:
+        queries.append(f"{artist} - {title} song")
+    elif title:
+        queries.append(f"{title} song lyrics")
+    if heard_lines:
+        for ln in heard_lines:
+            if ln.lower() != hook_phrase.lower():
+                queries.append(f"{ln[:85]} lyrics")
+                break
 
     raw_qs = parsed.get("search_queries") or []
     if isinstance(raw_qs, list):
         for q in raw_qs:
             if isinstance(q, str) and q.strip():
                 queries.append(q.strip())
-
     sq_single = str(parsed.get("search_query") or "").strip()
     if sq_single:
         queries.append(sq_single)
-
-    if title and artist:
-        queries.insert(0, f"{artist} - {title} song")
-    elif title:
-        queries.insert(0, f"{title} Myanmar song lyrics")
-
     if heard_text:
-        queries.append(f"{heard_text[:85]} lyrics")
         queries.append(f"{heard_text[:85]} song")
 
-    hint = f"{title} {artist} {heard_text}"
+    hint = " ".join(filter(None, [hook_phrase, title, heard_text] + heard_lines[:2]))
     yt_results = _search_music_candidates_sync(queries, hint_text=hint, max_results=5) if queries else []
 
+    # Suppress hallucinated artist if not supported by YouTube matches
+    verified_artist = _verify_artist_against_yt(artist, yt_results)
+    # Also suppress hallucinated title if it didn't match YouTube results while hook_phrase did
+    verified_title = title
+    if title and yt_results and hook_phrase and title.lower() != hook_phrase.lower():
+        t_toks = [t.lower() for t in re.split(r"[\s\-–—]+", title) if len(t) >= 2]
+        top_titles = " ".join(it.get("title", "") for it in yt_results[:3]).lower()
+        if t_toks and not any(tok in top_titles for tok in t_toks):
+            verified_title = ""
+
+    debug_out = ai_debug
+    if raw_fallback and not yt_results:
+        debug_out = f"{ai_debug} | raw={raw_fallback[:120]}"
+
     return {
-        "found": bool(parsed.get("found") or title or yt_results),
-        "title": title,
-        "artist": artist,
+        "found": bool(parsed.get("found") or verified_title or yt_results),
+        "title": verified_title,
+        "artist": verified_artist,
         "heard_text": heard_text,
         "search_query": queries[0] if queries else "",
         "source": "Gemini AI Audio",
-        "ai_debug": ai_debug,
+        "ai_debug": debug_out,
         "yt_results": yt_results,
     }
 
