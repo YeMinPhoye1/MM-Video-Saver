@@ -89,6 +89,10 @@ SUB_CHECK_TTL = max(0, int(os.getenv("SUB_CHECK_TTL", "60")))  # Live Force-Sub 
 RAW_API_ID = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
 API_ID = int(RAW_API_ID) if RAW_API_ID.isdigit() else 0
+
+# Gemini AI (Lyrics Text & Lyric Card Image Recognition — Supports both AQ. Vertex Express & AIza AI Studio)
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip()
 # ==============================================================================
 
 try:
@@ -194,6 +198,9 @@ group_auto_hits = 0
 inline_query_hits = 0
 media_tools_hits = 0
 spotify_hits = 0
+lyrics_search_hits = 0
+user_search_queries: dict[str, str] = {}
+gemini_last_ok_model = ""
 broadcast_running = False
 
 # Security & Health Alerts
@@ -1815,6 +1822,11 @@ async def handle_youtube_search(message: Message, query: str):
         btn_text = f"{idx}. {btn_title}{dur_part}"
         buttons.append([InlineKeyboardButton(text=btn_text, callback_data=f"pick|{link_id}")])
 
+    if len(user_search_queries) >= 300:
+        user_search_queries.pop(next(iter(user_search_queries)), None)
+    q_key = uuid.uuid4().hex[:8]
+    user_search_queries[q_key] = clean_query
+    buttons.append([InlineKeyboardButton(text="📝 သီချင်းစာသားနဲ့ ပြန်ရှာမယ် (AI)", callback_data=f"lyr_q|{q_key}")])
     buttons.append([InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg")])
     lines.append("\n👇 ဒေါင်းချင်တဲ့ သီချင်း / ဗီဒီယိုကို နှိပ်ရွေးပါ:")
 
@@ -1825,6 +1837,458 @@ async def handle_youtube_search(message: Message, query: str):
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         parse_mode=ParseMode.HTML,
     )
+
+
+# ================= Lyrics & Lyric Card Photo Search (Gemini AI + Free Fallback) =================
+def get_gemini_key_kind() -> str:
+    if not GEMINI_API_KEY:
+        return "None"
+    if GEMINI_API_KEY.startswith("AQ."):
+        return "Vertex Express (AQ.)"
+    if GEMINI_API_KEY.startswith("AIza"):
+        return "AI Studio (AIza)"
+    return "Custom Key"
+
+
+def get_gemini_status_label() -> str:
+    if not GEMINI_API_KEY:
+        return "⚠️ Free Fallback Only (GEMINI_API_KEY မထည့်ရသေးပါ)"
+    kind = get_gemini_key_kind()
+    if gemini_last_ok_model:
+        return f"✅ {kind} ({gemini_last_ok_model})"
+    return f"✅ {kind} (Ready)"
+
+
+def _build_gemini_targets() -> list[tuple[str, str, str]]:
+    """Returns list of (endpoint_label, model_name, url) supporting both AQ. Vertex AI Express and AIza AI Studio keys."""
+    if not GEMINI_API_KEY:
+        return []
+
+    default_models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"]
+    models = []
+    if GEMINI_MODEL:
+        models.append(GEMINI_MODEL)
+    for m in default_models:
+        if m not in models:
+            models.append(m)
+
+    vertex_targets = [
+        (
+            "Vertex",
+            m,
+            f"https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent?key={quote(GEMINI_API_KEY)}",
+        )
+        for m in models
+    ]
+    studio_targets = [
+        (
+            "AIStudio",
+            m,
+            f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={quote(GEMINI_API_KEY)}",
+        )
+        for m in models
+    ]
+
+    if GEMINI_API_KEY.startswith("AQ."):
+        return vertex_targets + studio_targets[:2]
+    return studio_targets + vertex_targets[:1]
+
+
+def _extract_json_from_text(raw_text: str) -> dict | None:
+    if not raw_text:
+        return None
+    txt = raw_text.strip()
+    txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"\s*```$", "", txt)
+    try:
+        obj = json.loads(txt)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        pass
+    m = re.search(r"\{[\s\S]*\}", txt)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            pass
+    return None
+
+
+def _call_gemini_generate_sync(
+    prompt: str,
+    image_b64: str | None = None,
+    mime_type: str = "image/jpeg",
+    timeout: int = 20,
+) -> tuple[dict | None, str]:
+    """Calls Gemini REST API (0MB extra library). Returns (parsed_json_or_text_dict, debug_status)."""
+    global gemini_last_ok_model
+
+    if not GEMINI_API_KEY:
+        return None, "GEMINI_API_KEY မထည့်ရသေးပါ"
+
+    parts: list[dict] = [{"text": prompt}]
+    if image_b64:
+        parts.append({"inlineData": {"mimeType": mime_type, "data": image_b64}})
+
+    payload = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "maxOutputTokens": 400,
+            "responseMimeType": "application/json",
+        },
+    }
+
+    targets = _build_gemini_targets()
+    errors: list[str] = []
+    tried_warp = False
+    active_proxies = None
+
+    for ep_label, model_name, url in targets:
+        try:
+            resp = requests.post(url, json=payload, timeout=timeout, proxies=active_proxies)
+            if resp.status_code == 200:
+                data = resp.json()
+                cands = data.get("candidates") or []
+                out_text = ""
+                if cands:
+                    c_parts = (cands[0].get("content") or {}).get("parts") or []
+                    out_text = "\n".join(str(p.get("text") or "") for p in c_parts if p.get("text")).strip()
+                if out_text:
+                    gemini_last_ok_model = f"{ep_label}:{model_name}"
+                    parsed = _extract_json_from_text(out_text)
+                    if parsed is not None:
+                        return parsed, f"OK ({ep_label}:{model_name})"
+                    return {"raw_text": out_text}, f"OK-Text ({ep_label}:{model_name})"
+                errors.append(f"[{ep_label}:{model_name}] Empty candidate")
+                continue
+
+            err_body = (resp.text or "").strip().replace("\n", " ")[:180]
+            errors.append(f"[{ep_label}:{model_name}] HTTP {resp.status_code}: {err_body}")
+
+            # Region block ဖြစ်ရင် Cloudflare WARP Proxy နဲ့ တစ်ခါပြန်စမ်းမည်
+            if resp.status_code in (400, 403) and "location is not supported" in err_body.lower() and not tried_warp:
+                tried_warp = True
+                yt_proxy, _ = get_youtube_proxy(auto_start=True)
+                if yt_proxy:
+                    active_proxies = {"http": yt_proxy, "https": yt_proxy}
+                    try:
+                        resp2 = requests.post(url, json=payload, timeout=timeout, proxies=active_proxies)
+                        if resp2.status_code == 200:
+                            data2 = resp2.json()
+                            cands2 = data2.get("candidates") or []
+                            out2 = ""
+                            if cands2:
+                                c_parts2 = (cands2[0].get("content") or {}).get("parts") or []
+                                out2 = "\n".join(str(p.get("text") or "") for p in c_parts2 if p.get("text")).strip()
+                            if out2:
+                                gemini_last_ok_model = f"{ep_label}:{model_name}+WARP"
+                                parsed2 = _extract_json_from_text(out2)
+                                return (parsed2 if parsed2 is not None else {"raw_text": out2}), f"OK ({ep_label}:{model_name}+WARP)"
+                    except Exception as we:
+                        errors.append(f"[WARP retry] {str(we)[:90]}")
+        except Exception as e:
+            errors.append(f"[{ep_label}:{model_name}] {str(e)[:120]}")
+
+    return None, " | ".join(errors[:2]) or "Gemini request failed"
+
+
+def _search_lrclib_sync(lyrics_query: str) -> dict | None:
+    try:
+        r = requests.get(
+            "https://lrclib.net/api/search",
+            params={"q": lyrics_query[:180]},
+            headers=BROWSER_HEADERS,
+            timeout=8,
+        )
+        if r.status_code != 200:
+            return None
+        arr = r.json()
+        if isinstance(arr, list) and arr:
+            top = arr[0]
+            if isinstance(top, dict) and top.get("trackName"):
+                return {
+                    "title": str(top.get("trackName") or "").strip(),
+                    "artist": str(top.get("artistName") or "").strip(),
+                }
+    except Exception:
+        pass
+    return None
+
+
+def looks_like_lyrics_text(text: str) -> bool:
+    """Short song titles go straight to fast YouTube search; multi-line or long lyric lines auto-use Lyrics AI."""
+    if not text:
+        return False
+    stripped = text.strip()
+    if "\n" in stripped and len(stripped) >= 18:
+        return True
+    if len(stripped) >= 55:
+        return True
+    if len(stripped.split()) >= 8:
+        return True
+    return False
+
+
+def _identify_song_from_lyrics_sync(lyrics_text: str) -> dict:
+    clean_lyrics = re.sub(r"\s+", " ", lyrics_text.strip())[:500]
+    ai_debug = ""
+    title = ""
+    artist = ""
+    search_query = ""
+    source = "YouTube Lyrics"
+
+    # 1) Gemini AI (Primary — best for Burmese & English lyrics)
+    if GEMINI_API_KEY:
+        prompt = (
+            "You are a music identification expert (especially strong in Myanmar/Burmese and international songs). "
+            "Given the song lyrics snippet below, identify the exact song title and artist/singer. "
+            "Return ONLY a JSON object with these keys:\n"
+            '{"found": true/false, "title": "song title in original language", "artist": "singer/artist name", '
+            '"search_query": "best concise YouTube search query with song title and artist"}\n'
+            "If you are not sure about the exact song, set found to false and still provide the best short YouTube search_query.\n\n"
+            f"Lyrics:\n{clean_lyrics}"
+        )
+        parsed, ai_debug = _call_gemini_generate_sync(prompt, timeout=18)
+        if isinstance(parsed, dict):
+            title = str(parsed.get("title") or "").strip()
+            artist = str(parsed.get("artist") or "").strip()
+            search_query = str(parsed.get("search_query") or "").strip()
+            if parsed.get("found") and (title or search_query):
+                source = "Gemini AI"
+
+    # 2) Free Fallback: LRCLIB
+    if not search_query:
+        lrc = _search_lrclib_sync(clean_lyrics)
+        if lrc and lrc.get("title"):
+            title = lrc["title"]
+            artist = lrc.get("artist") or ""
+            search_query = f"{artist} - {title}" if artist else title
+            source = "LRCLIB"
+
+    # 3) Free Fallback: Direct YouTube Lyrics Search
+    if not search_query:
+        snippet_short = clean_lyrics[:90]
+        search_query = f"{snippet_short} lyrics"
+        source = "YouTube Lyrics"
+    elif title and artist and artist.lower() not in search_query.lower():
+        search_query = f"{artist} - {title}"
+
+    yt_results = _search_youtube_sync(search_query, max_results=5)
+    if not yt_results and title:
+        yt_results = _search_youtube_sync(title, max_results=5)
+
+    return {
+        "title": title,
+        "artist": artist,
+        "search_query": search_query,
+        "source": source,
+        "ai_debug": ai_debug,
+        "yt_results": yt_results,
+    }
+
+
+def _identify_song_from_image_sync(image_path: str) -> dict:
+    with open(image_path, "rb") as f:
+        img_b64 = base64.b64encode(f.read()).decode("ascii")
+
+    prompt = (
+        "Read the text in this image carefully (it may be a Burmese/Myanmar or English song lyric card, "
+        "music player screenshot, or video screenshot with lyrics on screen). "
+        "Extract the song title, artist/singer name, and a short key lyric line if visible. "
+        "If only lyrics are shown without a title, identify the exact song title and artist from those lyrics. "
+        "Return ONLY a JSON object with these keys:\n"
+        '{"found": true/false, "title": "song title", "artist": "artist/singer name", '
+        '"lyrics_excerpt": "1 short line of lyrics read from image", '
+        '"search_query": "best concise YouTube search query (artist + song title)"}'
+    )
+    parsed, ai_debug = _call_gemini_generate_sync(prompt, image_b64=img_b64, mime_type="image/jpeg", timeout=25)
+    if not isinstance(parsed, dict):
+        return {"found": False, "ai_debug": ai_debug, "yt_results": []}
+
+    title = str(parsed.get("title") or "").strip()
+    artist = str(parsed.get("artist") or "").strip()
+    lyrics_excerpt = str(parsed.get("lyrics_excerpt") or "").strip()
+    search_query = str(parsed.get("search_query") or "").strip()
+
+    if not search_query:
+        if title and artist:
+            search_query = f"{artist} - {title}"
+        elif title:
+            search_query = title
+        elif lyrics_excerpt:
+            search_query = f"{lyrics_excerpt[:80]} lyrics"
+
+    yt_results = []
+    if search_query:
+        yt_results = _search_youtube_sync(search_query, max_results=5)
+        if not yt_results and title:
+            yt_results = _search_youtube_sync(title, max_results=5)
+
+    return {
+        "found": bool(parsed.get("found") or title or yt_results),
+        "title": title,
+        "artist": artist,
+        "lyrics_excerpt": lyrics_excerpt,
+        "search_query": search_query,
+        "ai_debug": ai_debug,
+        "yt_results": yt_results,
+    }
+
+
+async def send_song_identification_results(
+    chat_id: int,
+    user_id: int,
+    status_msg_id: int,
+    res: dict,
+    header_badge: str,
+):
+    yt_results = res.get("yt_results") or []
+    title = res.get("title") or ""
+    artist = res.get("artist") or ""
+    excerpt = res.get("lyrics_excerpt") or ""
+    source = res.get("source") or "Gemini AI"
+
+    if not yt_results:
+        msg = "❌ ဒီစာသား / ပုံနဲ့ ကိုက်ညီတဲ့ သီချင်းကို YouTube မှာ ရှာမတွေ့ပါ။ သီချင်းစာသား နည်းနည်းပိုရှင်းအောင် ရိုက်ပို့ကြည့်ပါ။"
+        if user_id in OWNER_IDS and res.get("ai_debug"):
+            msg += f"\n\n🛠 Owner AI Debug:\n<code>{html.escape(str(res['ai_debug'])[:300])}</code>"
+        await safe_edit_text(msg, chat_id, status_msg_id, parse_mode=ParseMode.HTML)
+        return
+
+    lines = [f"{header_badge} <i>({html.escape(source)})</i>\n"]
+    if title:
+        lines.append(f"🎵 သီချင်း: <b>{html.escape(title[:90])}</b>")
+    if artist:
+        lines.append(f"👤 အဆိုတော်: <b>{html.escape(artist[:80])}</b>")
+    if excerpt:
+        lines.append(f"📝 စာသား: <i>“{html.escape(excerpt[:90])}”</i>")
+    lines.append("")
+
+    buttons = []
+    top = yt_results[0]
+    top_display = f"{artist} - {title}" if (title and artist) else (title or top["title"])
+    top_lid = store_user_link(top["url"], title=top_display)
+
+    # 1-Tap Instant Download buttons for top match
+    buttons.append([InlineKeyboardButton(text="⚡ #1 ကို M4A တန်းဒေါင်းမယ်", callback_data=f"dl|mp3|m4a|{top_lid}")])
+    buttons.append(
+        [
+            InlineKeyboardButton(text="🎧 #1 MP3 320", callback_data=f"dl|mp3|320|{top_lid}"),
+            InlineKeyboardButton(text="🎬 #1 Video (MP4)", callback_data=f"menu|video|{top_lid}"),
+        ]
+    )
+
+    for idx, item in enumerate(yt_results[:5], start=1):
+        lid = top_lid if idx == 1 else store_user_link(item["url"], title=item["title"])
+        dur_p = f" [{item['duration']}]" if item.get("duration") else ""
+        ch_p = f" • {html.escape(item['channel'][:24])}" if item.get("channel") else ""
+        lines.append(f"<b>{idx}.</b> {html.escape(item['title'][:68])}{dur_p}{ch_p}")
+        if idx > 1:
+            btn_t = item["title"][:34] + ("…" if len(item["title"]) > 34 else "")
+            buttons.append([InlineKeyboardButton(text=f"{idx}. {btn_t}{dur_p}", callback_data=f"pick|{lid}")])
+
+    buttons.append([InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg")])
+    lines.append("\n👇 တန်းဒေါင်းနိုင်သလို တခြားရလဒ်တွေကိုလည်း ရွေးနိုင်ပါတယ်:")
+
+    await safe_edit_text(
+        "\n".join(lines),
+        chat_id,
+        status_msg_id,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def handle_lyrics_search(
+    message: Message,
+    lyrics_text: str,
+    edit_msg_id: int | None = None,
+    requester_id: int | None = None,
+):
+    global lyrics_search_hits
+    clean_text = lyrics_text.strip()
+    if len(clean_text) < 4:
+        await message.reply("⚠️ ရှာချင်တဲ့ သီချင်းစာသားကို အနည်းဆုံး စာလုံး ၄ လုံး ရိုက်ပို့ပေးပါ။")
+        return
+
+    lyrics_search_hits += 1
+    if edit_msg_id:
+        status_msg_id = edit_msg_id
+        await safe_edit_text("📝 သီချင်းစာသားကနေ သီချင်းနာမည် ရှာဖော်နေပါတယ်...", message.chat.id, status_msg_id)
+    else:
+        sm = await message.reply("📝 သီချင်းစာသားကနေ သီချင်းနာမည် ရှာဖော်နေပါတယ်...")
+        status_msg_id = sm.message_id
+
+    async with extract_semaphore:
+        res = await asyncio.to_thread(_identify_song_from_lyrics_sync, clean_text)
+
+    uid = requester_id if requester_id is not None else (message.from_user.id if message.from_user else 0)
+    await send_song_identification_results(
+        message.chat.id,
+        uid,
+        status_msg_id,
+        res,
+        "📝 <b>သီချင်းစာသားဖြင့် ရှာတွေ့ပါပြီ!</b>",
+    )
+
+
+async def handle_photo_lyrics_search(message: Message, photo_obj):
+    global lyrics_search_hits
+    chat_id = message.chat.id
+    user_id = message.from_user.id
+
+    if not GEMINI_API_KEY:
+        hint = (
+            "\n\n🛠 Owner Setup: VPS <code>.env</code> ထဲမှာ <code>GEMINI_API_KEY=...</code> ထည့်ပြီး Restart ချပါ။"
+            if user_id in OWNER_IDS
+            else ""
+        )
+        await message.reply(
+            f"📷 ပုံထဲက သီချင်းစာသားဖတ်ရှာဖို့ Gemini AI မချိတ်ရသေးပါ။ သီချင်းစာသားကို ရိုက်ပို့ပြီး ရှာနိုင်ပါတယ်။{hint}",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    lyrics_search_hits += 1
+    status_msg = await message.reply("🖼 ပုံထဲက သီချင်းစာသားကို AI နဲ့ ဖတ်ပြီး ရှာနေပါတယ်...")
+    tmp_img = os.path.join(DOWNLOAD_DIR, f"lyr_img_{chat_id}_{uuid.uuid4().hex[:6]}.jpg")
+
+    try:
+        tg_file = await bot.get_file(photo_obj.file_id)
+        await bot.download_file(tg_file.file_path, destination=tmp_img)
+
+        async with extract_semaphore:
+            res = await asyncio.to_thread(_identify_song_from_image_sync, tmp_img)
+
+        if not res.get("yt_results"):
+            msg = "❌ ပုံထဲမှာ သီချင်းစာသား (သို့) သီချင်းနာမည် ရှာမတွေ့ပါ။ စာသားကြည်လင်တဲ့ Lyric ပုံ (သို့) စာသားရိုက်ပို့ပြီး စမ်းကြည့်ပါ။"
+            if user_id in OWNER_IDS and res.get("ai_debug"):
+                msg += f"\n\n🛠 Owner AI Debug:\n<code>{html.escape(str(res['ai_debug'])[:300])}</code>"
+            await safe_edit_text(msg, chat_id, status_msg.message_id, parse_mode=ParseMode.HTML)
+            return
+
+        await send_song_identification_results(
+            chat_id,
+            user_id,
+            status_msg.message_id,
+            res,
+            "🖼 <b>ပုံထဲက သီချင်းကို ရှာတွေ့ပါပြီ!</b>",
+        )
+    except Exception as e:
+        print(f"[Photo Lyrics Search Error]: {e}")
+        err_msg = "❌ ပုံဖတ်ရာတွင် အမှားဖြစ်သွားပါတယ်။ ခဏနေမှ ပြန်စမ်းကြည့်ပါ။"
+        if user_id in OWNER_IDS:
+            err_msg += f"\n\n🛠 Owner Debug:\n<code>{html.escape(str(e)[:250])}</code>"
+        await safe_edit_text(err_msg, chat_id, status_msg.message_id, parse_mode=ParseMode.HTML)
+    finally:
+        if os.path.exists(tmp_img):
+            try:
+                os.remove(tmp_img)
+            except Exception:
+                pass
+        free_memory()
 
 
 # ================= Spotify Link -> YouTube Audio/Video Resolver =================
@@ -3534,6 +3998,97 @@ async def handle_search_cmd(message: Message):
     await handle_youtube_search(message, query)
 
 
+@dp.message(Command("lyrics"))
+async def handle_lyrics_cmd(message: Message):
+    if not message.from_user:
+        return
+    if is_user_banned(message.from_user.id):
+        if message.chat.type == "private":
+            await message.reply("🚫 သင့်အကောင့်ကို Bot အသုံးပြုခွင့် ပိတ်ထားပါတယ်။")
+        return
+    if message.chat.type == "private" and not await is_user_allowed(message.from_user):
+        await send_force_sub_prompt(message.chat.id)
+        return
+
+    parts = (message.text or "").split(None, 1)
+    if len(parts) > 1 and parts[1].strip():
+        q = parts[1].strip()
+        notify_if_watched(message.from_user, f"သီချင်းစာသားရှာသည် (/lyrics): {q[:120]}")
+        await handle_lyrics_search(message, q)
+        return
+
+    if message.reply_to_message:
+        if message.reply_to_message.photo:
+            notify_if_watched(message.from_user, "ပုံကို Reply ပြန်၍ /lyrics ရှာသည်")
+            await handle_photo_lyrics_search(message, message.reply_to_message.photo[-1])
+            return
+        rep_txt = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()
+        if rep_txt:
+            notify_if_watched(message.from_user, f"Reply စာသားဖြင့် /lyrics ရှာသည်: {rep_txt[:120]}")
+            await handle_lyrics_search(message, rep_txt)
+            return
+
+    await message.reply(
+        "📝 <b>သီချင်းစာသား / Lyric ပုံနဲ့ ရှာနည်း</b>\n\n"
+        "၁။ <b>စာသားရိုက်ရှာရန်:</b>\n"
+        "<code>/lyrics ငါကမင်းရဲ့ ဘဝမှာ အစားထိုး ခဏပါပဲ</code>\n"
+        "(သို့မဟုတ် စာသား ၂ ကြောင်းလောက် တိုက်ရိုက် Paste ပို့လိုက်ရုံနဲ့လည်း Auto ရှာပေးပါတယ်)\n\n"
+        "၂။ <b>Lyric Card / Screenshot ပုံနဲ့ ရှာရန်:</b>\n"
+        "သီချင်းစာသားပုံကို Bot ဆီ တိုက်ရိုက်ပို့လိုက်ရုံပါပဲ!",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@dp.message(Command("aicheck"))
+async def handle_aicheck_cmd(message: Message):
+    if not message.from_user or message.from_user.id not in OWNER_IDS:
+        return
+
+    if not GEMINI_API_KEY:
+        await message.reply(
+            "⚠️ <code>GEMINI_API_KEY</code> မထည့်ရသေးပါ!\n\n"
+            "VPS <code>/opt/mm-video-saver/.env</code> ထဲမှာ <code>GEMINI_API_KEY=your_key</code> ထည့်ပြီး Bot ကို Restart ချပေးပါ။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    status_msg = await message.reply("🧪 Gemini AI ချိတ်ဆက်မှုကို စမ်းသပ်စစ်ဆေးနေပါတယ်...")
+
+    def _test_ai_sync():
+        t0 = time.time()
+        parsed, dbg = _call_gemini_generate_sync(
+            'Identify the Myanmar song for lyric "ငါကမင်းရဲ့ ဘဝမှာ အစားထိုး ခဏပါပဲ". '
+            'Return JSON: {"found": true, "title": "...", "artist": "..."}',
+            timeout=15,
+        )
+        ms = int((time.time() - t0) * 1000)
+        return parsed, dbg, ms
+
+    parsed, dbg, ms = await asyncio.to_thread(_test_ai_sync)
+    if parsed:
+        sample = json.dumps(parsed, ensure_ascii=False)[:220]
+        await safe_edit_text(
+            f"✅ <b>Gemini AI ချိတ်ဆက်မှု အောင်မြင်ပါတယ်!</b>\n\n"
+            f"• Key Type: <code>{html.escape(get_gemini_key_kind())}</code>\n"
+            f"• Result: <code>{html.escape(dbg)}</code>\n"
+            f"• Latency: <b>{ms} ms</b>\n"
+            f"• Test Output: <code>{html.escape(sample)}</code>",
+            message.chat.id,
+            status_msg.message_id,
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        await safe_edit_text(
+            f"❌ <b>Gemini AI ချိတ်ဆက်မှု မအောင်မြင်ပါ</b>\n\n"
+            f"• Key Type: <code>{html.escape(get_gemini_key_kind())}</code>\n"
+            f"• Error: <code>{html.escape(dbg[:380])}</code>\n\n"
+            f"💡 စစ်ဆေးရန်: Key သက်တမ်း / Quota / Billing သို့မဟုတ် AI Studio မှ <code>AIza...</code> Key အသစ် ပြန်ထုတ်ကြည့်ပါ။",
+            message.chat.id,
+            status_msg.message_id,
+            parse_mode=ParseMode.HTML,
+        )
+
+
 @dp.message(Command("stats"))
 async def send_stats(message: Message):
     if not message.from_user or message.from_user.id not in OWNER_IDS:
@@ -3581,7 +4136,8 @@ async def send_stats(message: Message):
         f"• VPS Disk: {disk_line}{uptime_part}\n"
         f"• Workers: {active_workers_count}/{MAX_WORKERS} busy | Queue: {q_size}/{MAX_QUEUE_SIZE}\n"
         f"• Cache Hits (1s): {cache_hits} (RAM: {ram_cache_count}) | Direct CDN: {direct_cdn_hits}\n"
-        f"• Group Auto-DL: {group_auto_hits} | Inline: {inline_query_hits} | Spotify: {spotify_hits} | Tools: {media_tools_hits}\n"
+        f"• Group Auto-DL: {group_auto_hits} | Inline: {inline_query_hits} | Spotify: {spotify_hits} | Tools: {media_tools_hits} | Lyrics/Photo: {lyrics_search_hits}\n"
+        f"• Gemini AI: {get_gemini_status_label()}\n"
         f"• Database: {db_status_msg}\n"
         f"• Users: {total_u} ဦး (Verified: {verified_u} | Blocked: {blocked_u} | Banned: {len(banned_users)})\n"
         f"• Security: Daily Limit = {limit_str} | Force-Sub: Live ({SUB_CHECK_TTL}s) | Watch: {len(WATCH_IDS)} ဦး\n"
@@ -3593,7 +4149,7 @@ async def send_stats(message: Message):
         f"• WARP: {warp_status_msg}\n"
         f"• Active YT Proxy: {proxy_status}\n"
         f"• Cookies: {cookie_status}\n"
-        f"• Owner: /setcookies | /update | /ytcheck | /broadcast | /ban | /unban | /setlimit"
+        f"• Owner: /setcookies | /update | /ytcheck | /aicheck | /broadcast | /ban | /unban | /setlimit"
     )
 
 
@@ -4028,7 +4584,7 @@ async def send_welcome(message: Message):
     welcome_text = (
         "မင်္ဂလာပါ! 🎬🎵🖼 All-in-One Downloader Bot မှ ကြိုဆိုပါတယ်။\n\n"
         "• <b>Link ပို့ပြီးဒေါင်းရန်:</b> TikTok, YouTube (+ Playlist), Spotify, Facebook, Instagram, Pinterest & X Link တွေကို ပို့လိုက်ပါ။\n"
-        "• <b>သီချင်းနာမည်ရိုက်ရှာရန်:</b> Link မရှိလည်း သီချင်းနာမည် (ဥပမာ— <code>လေပြေလေညင်း Richal</code>) ရိုက်ပို့ရုံနဲ့ တန်းရှာဒေါင်းနိုင်ပါတယ်။\n"
+        "• <b>သီချင်းနာမည် / စာသား / Lyric ပုံဖြင့်ရှာရန်:</b> သီချင်းနာမည်၊ သီချင်းစာသား (<code>/lyrics</code>) သို့မဟုတ် Lyric Card ပုံပို့ရုံနဲ့ တန်းရှာဒေါင်းနိုင်ပါတယ်။\n"
         "• <b>Media Tools:</b> ဗီဒီယို/သီချင်းဖိုင် Forward ပို့လိုက်ရုံနဲ့ <b>MP3 ခွဲထုတ်၊ Video Note (အဝိုင်း)၊ Trim ဖြတ်၊ Slowed+Reverb၊ Bass Boost နဲ့ Shazam</b> သုံးနိုင်ပါတယ်။\n"
         f"• <b>Inline & Group:</b> Chat တိုင်းမှာ {inline_hint} ရိုက်ရှာနိုင်ပြီး Group ထဲထည့်ထားရင် Auto ဒေါင်းပေးပါတယ်။\n"
         "• <b>Invite & Rank:</b> <code>/invite</code> နဲ့ သူငယ်ချင်းဖိတ်ပြီး <code>/top</code> မှာ အဆင့်ကြည့်နိုင်ပါတယ်။\n\n"
@@ -4039,6 +4595,30 @@ async def send_welcome(message: Message):
         parse_mode=ParseMode.HTML,
         reply_markup=build_share_markup(),
     )
+
+
+@dp.message(F.chat.type == "private", F.photo)
+async def handle_photo_upload(message: Message):
+    if not message.from_user or not message.photo:
+        return
+    if is_user_banned(message.from_user.id):
+        await message.reply("🚫 သင့်အကောင့်ကို Bot အသုံးပြုခွင့် ပိတ်ထားပါတယ်။")
+        return
+    if not await is_user_allowed(message.from_user):
+        await send_force_sub_prompt(message.chat.id)
+        return
+
+    # Photo caption ထဲမှာ URL ပါလာရင် Link အဖြစ် ဦးစားပေးမည်
+    cap = (message.caption or "").strip()
+    if cap:
+        cap_url = extract_first_url(cap)
+        if cap_url:
+            link_id = store_user_link(cap_url)
+            await message.reply("📥 ဘယ် Format နဲ့ ဒေါင်းချင်ပါသလဲ?", reply_markup=build_main_menu(link_id))
+            return
+
+    notify_if_watched(message.from_user, "Lyric / သီချင်းပုံ ပို့၍ ရှာသည်")
+    await handle_photo_lyrics_search(message, message.photo[-1])
 
 
 @dp.message(F.chat.type == "private", F.video | F.audio | F.voice | F.video_note)
@@ -4207,7 +4787,10 @@ async def handle_link_or_search(message: Message):
 
     url = extract_first_url(text)
     if not url:
-        await handle_youtube_search(message, text)
+        if looks_like_lyrics_text(text):
+            await handle_lyrics_search(message, text)
+        else:
+            await handle_youtube_search(message, text)
         return
 
     if is_spotify_url(url):
@@ -4396,6 +4979,20 @@ async def handle_callbacks(call: CallbackQuery):
             reply_markup=build_main_menu(lid),
             parse_mode=ParseMode.HTML,
         )
+        return
+
+    # Re-run Search Query via Lyrics AI
+    if parts[0] == "lyr_q" and len(parts) == 2:
+        if call.message.chat.type == "private" and not await is_user_allowed(call.from_user):
+            await call.answer("❌ Channel ကို အရင် Join ပါ!", show_alert=True)
+            await send_force_sub_prompt(chat_id)
+            return
+        q_text = user_search_queries.get(parts[1])
+        if not q_text:
+            await call.answer("⚠️ ရှာဖွေမှု သက်တမ်းကုန်သွားပါပြီ။ စာသားပြန်ပို့ပေးပါ။", show_alert=True)
+            return
+        await call.answer("📝 စာသားဖြင့် ပြန်ရှာနေပါတယ်...")
+        asyncio.create_task(handle_lyrics_search(call.message, q_text, edit_msg_id=msg_id, requester_id=user_id))
         return
 
     # Search Result Selection
@@ -5353,6 +5950,7 @@ async def setup_bot_commands():
     default_cmds = [
         BotCommand(command="start", description="Bot စတင်အသုံးပြုရန်"),
         BotCommand(command="search", description="YouTube သီချင်း / ဗီဒီယို ရှာရန်"),
+        BotCommand(command="lyrics", description="သီချင်းစာသား / Lyric ပုံနဲ့ ရှာရန်"),
         BotCommand(command="invite", description="သူငယ်ချင်း ဖိတ်ခေါ်ရန်"),
         BotCommand(command="top", description="အဆင့်ဇယား (Leaderboard) ကြည့်ရန်"),
         BotCommand(command="help", description="အသုံးပြုနည်း ကြည့်ရန်"),
@@ -5361,6 +5959,7 @@ async def setup_bot_commands():
     owner_cmds = default_cmds + [
         BotCommand(command="stats", description="VPS + Bot အခြေအနေ စစ်ရန် (Owner)"),
         BotCommand(command="ytcheck", description="YouTube + WARP စစ်ရန် (Owner)"),
+        BotCommand(command="aicheck", description="Gemini AI ချိတ်ဆက်မှု စစ်ရန် (Owner)"),
         BotCommand(command="setcookies", description="Cookies အသစ်လဲရန် (Owner)"),
         BotCommand(command="update", description="yt-dlp Update တင်ရန် (Owner)"),
         BotCommand(command="broadcast", description="User အားလုံးဆီ စာပို့ရန် (Owner)"),
