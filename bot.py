@@ -1958,9 +1958,10 @@ def _call_gemini_generate_sync(
     mime_type: str = "image/jpeg",
     audio_b64: str | None = None,
     audio_mime_type: str = "audio/mp3",
-    timeout: int = 20,
+    use_search: bool = False,
+    timeout: int = 24,
 ) -> tuple[dict | None, str]:
-    """Calls Gemini REST API (Text / Image / Audio) with automatic Cloudflare WARP bypass for restricted regions."""
+    """Calls Gemini REST API (Text / Image / Audio + optional Google Search Grounding) with automatic WARP bypass."""
     global gemini_last_ok_model, gemini_force_warp
 
     if not GEMINI_API_KEY:
@@ -1972,20 +1973,25 @@ def _call_gemini_generate_sync(
     if audio_b64:
         parts.append({"inlineData": {"mimeType": audio_mime_type, "data": audio_b64}})
 
-    payload = {
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {
+    def _build_payload(with_search: bool) -> dict:
+        gen_cfg: dict = {
             "temperature": 0.1,
-            "maxOutputTokens": 450,
-            "responseMimeType": "application/json",
-        },
-    }
+            "maxOutputTokens": 700,
+        }
+        if not with_search:
+            gen_cfg["responseMimeType"] = "application/json"
+        pl: dict = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": gen_cfg,
+        }
+        if with_search:
+            pl["tools"] = [{"google_search": {}}]
+        return pl
 
     targets = _build_gemini_targets()
     errors: list[str] = []
     vertex_api_disabled = False
 
-    # Myanmar / Region-restricted IP တွေအတွက် WARP ကို အလိုအလျောက် (သို့ GEMINI_USE_WARP=1 ဆို အမြဲ) သုံးမည်
     use_warp_now = (GEMINI_USE_WARP in ("1", "true", "yes", "on")) or gemini_force_warp
     active_proxies = None
     via_warp = False
@@ -2008,43 +2014,56 @@ def _call_gemini_generate_sync(
             return True
         return False
 
+    search_modes = [True, False] if use_search else [False]
+
     for ep_label, model_name, url in targets:
         if ep_label == "Vertex" and vertex_api_disabled:
             continue
 
-        for pass_idx in range(2):
-            try:
-                resp = requests.post(url, json=payload, timeout=timeout, proxies=active_proxies)
-                if resp.status_code == 200:
-                    out_text = _extract_gemini_text_from_response(resp.json())
-                    if out_text:
-                        suffix = "+WARP" if via_warp else ""
-                        gemini_last_ok_model = f"{ep_label}:{model_name}{suffix}"
-                        parsed = _extract_json_from_text(out_text)
-                        if parsed is not None:
-                            return parsed, f"OK ({ep_label}:{model_name}{suffix})"
-                        return {"raw_text": out_text}, f"OK-Text ({ep_label}:{model_name}{suffix})"
-                    errors.append(f"[{ep_label}:{model_name}] Empty candidate")
+        for with_search in search_modes:
+            payload = _build_payload(with_search)
+            should_try_without_search = False
+            for pass_idx in range(2):
+                try:
+                    resp = requests.post(url, json=payload, timeout=timeout, proxies=active_proxies)
+                    if resp.status_code == 200:
+                        out_text = _extract_gemini_text_from_response(resp.json())
+                        if out_text:
+                            suffix = ("+Search" if with_search else "") + ("+WARP" if via_warp else "")
+                            gemini_last_ok_model = f"{ep_label}:{model_name}{suffix}"
+                            parsed = _extract_json_from_text(out_text)
+                            if parsed is not None:
+                                return parsed, f"OK ({ep_label}:{model_name}{suffix})"
+                            return {"raw_text": out_text}, f"OK-Text ({ep_label}:{model_name}{suffix})"
+                        errors.append(f"[{ep_label}:{model_name}] Empty candidate")
+                        break
+
+                    err_body = (resp.text or "").strip().replace("\n", " ")[:220]
+
+                    if pass_idx == 0 and _is_gemini_region_error(resp.status_code, err_body) and _try_enable_warp():
+                        continue
+
+                    # If google_search tool isn't supported on this model/tier, retry same target without tool
+                    if with_search and resp.status_code in (400, 403, 429):
+                        low_e = err_body.lower()
+                        if any(k in low_e for k in ("google_search", "search", "tool", "grounding", "not supported", "quota")):
+                            should_try_without_search = True
+                            break
+
+                    errors.append(f"[{ep_label}:{model_name}] HTTP {resp.status_code}: {err_body}")
+
+                    if ep_label == "Vertex" and resp.status_code == 403 and (
+                        "has not been used in project" in err_body.lower() or "it is disabled" in err_body.lower()
+                    ):
+                        vertex_api_disabled = True
+                    break
+                except Exception as e:
+                    if pass_idx == 0 and _try_enable_warp():
+                        continue
+                    errors.append(f"[{ep_label}:{model_name}] {str(e)[:120]}")
                     break
 
-                err_body = (resp.text or "").strip().replace("\n", " ")[:220]
-
-                # Myanmar / unsupported region block -> switch to Cloudflare WARP and retry immediately
-                if pass_idx == 0 and _is_gemini_region_error(resp.status_code, err_body) and _try_enable_warp():
-                    continue
-
-                errors.append(f"[{ep_label}:{model_name}] HTTP {resp.status_code}: {err_body}")
-
-                # Vertex API disabled in GCP project -> skip remaining Vertex models immediately
-                if ep_label == "Vertex" and resp.status_code == 403 and (
-                    "has not been used in project" in err_body.lower() or "it is disabled" in err_body.lower()
-                ):
-                    vertex_api_disabled = True
-                break
-            except Exception as e:
-                if pass_idx == 0 and _try_enable_warp():
-                    continue
-                errors.append(f"[{ep_label}:{model_name}] {str(e)[:120]}")
+            if not should_try_without_search:
                 break
 
     return None, " | ".join(errors[:2]) or "Gemini request failed"
@@ -2087,58 +2106,181 @@ def looks_like_lyrics_text(text: str) -> bool:
     return False
 
 
+NON_MUSIC_JUNK_KEYWORDS = (
+    "free funer",
+    "funeral",
+    "နာရေး",
+    "နေရပ်လိပ်စာ",
+    "အသက်-",
+    "အသက် -",
+    "အသက်(",
+    "အသက် (",
+    "walking tour",
+    "4k walk",
+    "street walk",
+    "မြေဗလာလမ်း",
+    "သတင်း",
+    "news live",
+)
+MUSIC_POSITIVE_KEYWORDS = (
+    "official",
+    "lyrics",
+    "lyric",
+    "mv",
+    "music",
+    "audio",
+    "song",
+    "cover",
+    "acoustic",
+    "feat",
+    "ft.",
+    "ft ",
+    "သီချင်း",
+    "စာသား",
+    "records",
+    "entertainment",
+    "vevo",
+)
+
+
+def _duration_str_to_seconds(dur_str: str) -> int:
+    if not dur_str:
+        return 0
+    val = parse_timestamp_seconds(dur_str)
+    return int(val) if val is not None else 0
+
+
+def _score_music_youtube_item(item: dict, hint_tokens: list[str]) -> int:
+    title = (item.get("title") or "").lower()
+    channel = (item.get("channel") or "").lower()
+    combined = f"{title} {channel}"
+
+    # Hard penalty for obituaries, walking tours, news, etc.
+    for junk in NON_MUSIC_JUNK_KEYWORDS:
+        if junk in combined:
+            return -100
+
+    dur_s = _duration_str_to_seconds(item.get("duration") or "")
+    score = 0
+    if 60 <= dur_s <= 600:
+        score += 15
+    elif dur_s > 900:
+        score -= 45
+    elif 0 < dur_s < 30:
+        score -= 10
+
+    for kw in MUSIC_POSITIVE_KEYWORDS:
+        if kw in combined:
+            score += 12
+
+    for tok in hint_tokens:
+        if tok and len(tok) >= 2 and tok in combined:
+            score += 22
+
+    return score
+
+
+def _search_music_candidates_sync(queries: list[str], hint_text: str = "", max_results: int = 5) -> list[dict]:
+    """Runs ranked music queries on YouTube, filtering out non-music junk (obituaries, long walking tours, etc.)."""
+    dedup_queries: list[str] = []
+    for q in queries:
+        qn = re.sub(r"\s+", " ", (q or "").strip())
+        if len(qn) >= 2 and qn.lower() not in [x.lower() for x in dedup_queries]:
+            dedup_queries.append(qn[:120])
+
+    hint_tokens = [
+        t.lower()
+        for t in re.split(r"[\s\-–—,|/()\[\]\"'“”]+", hint_text or "")
+        if len(t.strip()) >= 2
+    ][:10]
+
+    seen_urls: set[str] = set()
+    scored_pool: list[tuple[int, dict]] = []
+
+    for idx_q, q in enumerate(dedup_queries[:3]):
+        items = _search_youtube_sync(q, max_results=6)
+        good_in_this_query = 0
+        for item in items:
+            u = item.get("url") or ""
+            if not u or u in seen_urls:
+                continue
+            seen_urls.add(u)
+            sc = _score_music_youtube_item(item, hint_tokens)
+            # Slight preference for earlier (more specific) queries
+            sc += max(0, (2 - idx_q) * 5)
+            scored_pool.append((sc, item))
+            if sc >= 20:
+                good_in_this_query += 1
+        # If first query already yielded strong music matches, no need to burn extra latency
+        if idx_q == 0 and good_in_this_query >= 2:
+            break
+
+    if not scored_pool:
+        return []
+
+    scored_pool.sort(key=lambda x: x[0], reverse=True)
+    clean_only = [it for sc, it in scored_pool if sc > -50]
+    if clean_only:
+        return clean_only[:max_results]
+    return [it for _, it in scored_pool[:max_results]]
+
+
 def _identify_song_from_lyrics_sync(lyrics_text: str) -> dict:
     clean_lyrics = re.sub(r"\s+", " ", lyrics_text.strip())[:500]
     ai_debug = ""
     title = ""
     artist = ""
-    search_query = ""
+    queries: list[str] = []
     source = "YouTube Lyrics"
 
-    # 1) Gemini AI (Primary — best for Burmese & English lyrics)
+    # 1) Gemini AI with Google Search Grounding (verifies real Burmese & international songs)
     if GEMINI_API_KEY:
         prompt = (
-            "You are a music identification expert (especially strong in Myanmar/Burmese and international songs). "
-            "Given the song lyrics snippet below, identify the exact song title and artist/singer. "
+            "You are a Myanmar/Burmese and international music identification expert. "
+            "Use Google Search to verify the EXACT song title and real singer/artist for the lyrics below. "
+            "CRITICAL: Do NOT guess or invent an artist name if you cannot verify it — leave artist as empty string \"\" if unsure. "
             "Return ONLY a JSON object with these keys:\n"
-            '{"found": true/false, "title": "song title in original language", "artist": "singer/artist name", '
-            '"search_query": "best concise YouTube search query with song title and artist"}\n'
-            "If you are not sure about the exact song, set found to false and still provide the best short YouTube search_query.\n\n"
+            '{"found": true/false, "title": "exact song title", "artist": "verified artist or empty string", '
+            '"search_queries": ["best YouTube music search query 1", "fallback lyrics query 2"]}\n\n'
             f"Lyrics:\n{clean_lyrics}"
         )
-        parsed, ai_debug = _call_gemini_generate_sync(prompt, timeout=18)
+        parsed, ai_debug = _call_gemini_generate_sync(prompt, use_search=True, timeout=22)
         if isinstance(parsed, dict):
             title = str(parsed.get("title") or "").strip()
             artist = str(parsed.get("artist") or "").strip()
-            search_query = str(parsed.get("search_query") or "").strip()
-            if parsed.get("found") and (title or search_query):
+            raw_qs = parsed.get("search_queries") or []
+            if isinstance(raw_qs, list):
+                for q in raw_qs:
+                    if isinstance(q, str) and q.strip():
+                        queries.append(q.strip())
+            sq_single = str(parsed.get("search_query") or "").strip()
+            if sq_single:
+                queries.append(sq_single)
+            if parsed.get("found") and (title or queries):
                 source = "Gemini AI"
 
     # 2) Free Fallback: LRCLIB
-    if not search_query:
+    if not queries and not title:
         lrc = _search_lrclib_sync(clean_lyrics)
         if lrc and lrc.get("title"):
             title = lrc["title"]
             artist = lrc.get("artist") or ""
-            search_query = f"{artist} - {title}" if artist else title
+            queries.append(f"{artist} - {title}" if artist else f"{title} song")
             source = "LRCLIB"
 
-    # 3) Free Fallback: Direct YouTube Lyrics Search
-    if not search_query:
-        snippet_short = clean_lyrics[:90]
-        search_query = f"{snippet_short} lyrics"
-        source = "YouTube Lyrics"
-    elif title and artist and artist.lower() not in search_query.lower():
-        search_query = f"{artist} - {title}"
+    if title and artist:
+        queries.insert(0, f"{artist} - {title} official")
+    elif title:
+        queries.insert(0, f"{title} song lyrics")
+    queries.append(f"{clean_lyrics[:85]} lyrics")
 
-    yt_results = _search_youtube_sync(search_query, max_results=5)
-    if not yt_results and title:
-        yt_results = _search_youtube_sync(title, max_results=5)
+    hint = f"{title} {artist} {clean_lyrics[:60]}"
+    yt_results = _search_music_candidates_sync(queries, hint_text=hint, max_results=5)
 
     return {
         "title": title,
         "artist": artist,
-        "search_query": search_query,
+        "search_query": queries[0] if queries else "",
         "source": source,
         "ai_debug": ai_debug,
         "yt_results": yt_results,
@@ -2153,41 +2295,52 @@ def _identify_song_from_image_sync(image_path: str) -> dict:
         "Read the text in this image carefully (it may be a Burmese/Myanmar or English song lyric card, "
         "music player screenshot, or video screenshot with lyrics on screen). "
         "Extract the song title, artist/singer name, and a short key lyric line if visible. "
-        "If only lyrics are shown without a title, identify the exact song title and artist from those lyrics. "
+        "If only lyrics are shown without a title, use Google Search to identify the exact verified song title and artist. "
+        "Never guess an artist name if unsure (leave artist empty \"\"). "
         "Return ONLY a JSON object with these keys:\n"
-        '{"found": true/false, "title": "song title", "artist": "artist/singer name", '
-        '"lyrics_excerpt": "1 short line of lyrics read from image", '
-        '"search_query": "best concise YouTube search query (artist + song title)"}'
+        '{"found": true/false, "title": "song title", "artist": "artist/singer name or empty", '
+        '"lyrics_excerpt": "1 short key line of lyrics read from image", '
+        '"search_queries": ["best YouTube music query 1", "fallback query 2"]}'
     )
-    parsed, ai_debug = _call_gemini_generate_sync(prompt, image_b64=img_b64, mime_type="image/jpeg", timeout=25)
+    parsed, ai_debug = _call_gemini_generate_sync(
+        prompt,
+        image_b64=img_b64,
+        mime_type="image/jpeg",
+        use_search=True,
+        timeout=26,
+    )
     if not isinstance(parsed, dict):
         return {"found": False, "ai_debug": ai_debug, "yt_results": []}
 
     title = str(parsed.get("title") or "").strip()
     artist = str(parsed.get("artist") or "").strip()
     lyrics_excerpt = str(parsed.get("lyrics_excerpt") or "").strip()
-    search_query = str(parsed.get("search_query") or "").strip()
+    queries: list[str] = []
 
-    if not search_query:
-        if title and artist:
-            search_query = f"{artist} - {title}"
-        elif title:
-            search_query = title
-        elif lyrics_excerpt:
-            search_query = f"{lyrics_excerpt[:80]} lyrics"
+    if title and artist:
+        queries.append(f"{artist} - {title}")
+    elif title:
+        queries.append(f"{title} song")
 
-    yt_results = []
-    if search_query:
-        yt_results = _search_youtube_sync(search_query, max_results=5)
-        if not yt_results and title:
-            yt_results = _search_youtube_sync(title, max_results=5)
+    raw_qs = parsed.get("search_queries") or []
+    if isinstance(raw_qs, list):
+        for q in raw_qs:
+            if isinstance(q, str) and q.strip():
+                queries.append(q.strip())
+    sq_single = str(parsed.get("search_query") or "").strip()
+    if sq_single:
+        queries.append(sq_single)
+    if lyrics_excerpt:
+        queries.append(f"{lyrics_excerpt[:80]} lyrics")
+
+    yt_results = _search_music_candidates_sync(queries, hint_text=f"{title} {artist} {lyrics_excerpt}", max_results=5) if queries else []
 
     return {
         "found": bool(parsed.get("found") or title or yt_results),
         "title": title,
         "artist": artist,
         "lyrics_excerpt": lyrics_excerpt,
-        "search_query": search_query,
+        "search_query": queries[0] if queries else "",
         "ai_debug": ai_debug,
         "yt_results": yt_results,
     }
@@ -2198,24 +2351,29 @@ def _identify_song_from_audio_sync(audio_path: str, mime_type: str = "audio/mp3"
         audio_b64 = base64.b64encode(f.read()).decode("ascii")
 
     prompt = (
-        "Listen carefully to this audio clip. It is from a Telegram user searching for a song "
-        "(strong focus on Myanmar/Burmese and international songs). The audio may be:\n"
-        "1) A user speaking a song title, artist name, or request in Burmese or English,\n"
-        "2) A user singing, humming, or reciting song lyrics,\n"
-        "3) A recording, cover, slowed/reverb edit, or background clip of a song.\n"
-        "Identify the exact song title and artist/singer, and transcribe a short key phrase you heard. "
+        "Listen carefully to the ENTIRE audio clip from start to finish (do not stop at the first line!). "
+        "It is from a Telegram user searching for a song (especially Myanmar/Burmese or international songs). "
+        "The user may be singing, humming, reciting lyrics, speaking a song request, or recording a song.\n"
+        "Follow these steps strictly:\n"
+        "1. Carefully transcribe the lyrics/words you hear across the whole clip in accurate Burmese/English Unicode, "
+        "paying special attention to repeated chorus/hook phrases (these are often the song's title or main hook).\n"
+        "2. Use Google Search with the transcribed chorus/key lyric lines to verify the EXACT real song title "
+        "(including any English title it is officially known by) and the REAL verified singer/artist.\n"
+        "3. CRITICAL ANTI-HALLUCINATION RULE: Do NOT guess or invent an artist name if you are not 100% sure from search/knowledge. "
+        "If unsure of the artist, set artist to \"\" (empty string).\n"
         "Return ONLY a JSON object with these keys:\n"
         '{"found": true/false, "input_type": "speech|singing|music", '
-        '"heard_text": "short phrase or lyrics heard in original language", '
-        '"title": "song title in original language", '
-        '"artist": "artist/singer name", '
-        '"search_query": "best concise YouTube search query (artist + song title)"}'
+        '"heard_text": "most distinctive or repeated chorus lyric line heard", '
+        '"title": "verified exact song title or empty string", '
+        '"artist": "verified artist/singer name or empty string", '
+        '"search_queries": ["best YouTube music query (e.g. artist + title + song)", "chorus lyric line + lyrics/song"]}'
     )
     parsed, ai_debug = _call_gemini_generate_sync(
         prompt,
         audio_b64=audio_b64,
         audio_mime_type=mime_type,
-        timeout=28,
+        use_search=True,
+        timeout=32,
     )
     if not isinstance(parsed, dict):
         return {"found": False, "source": "Gemini AI Audio", "ai_debug": ai_debug, "yt_results": []}
@@ -2223,30 +2381,36 @@ def _identify_song_from_audio_sync(audio_path: str, mime_type: str = "audio/mp3"
     title = str(parsed.get("title") or "").strip()
     artist = str(parsed.get("artist") or "").strip()
     heard_text = str(parsed.get("heard_text") or "").strip()
-    search_query = str(parsed.get("search_query") or "").strip()
+    queries: list[str] = []
 
-    if not search_query:
-        if title and artist:
-            search_query = f"{artist} - {title}"
-        elif title:
-            search_query = title
-        elif heard_text:
-            search_query = heard_text[:90]
+    raw_qs = parsed.get("search_queries") or []
+    if isinstance(raw_qs, list):
+        for q in raw_qs:
+            if isinstance(q, str) and q.strip():
+                queries.append(q.strip())
 
-    yt_results = []
-    if search_query:
-        yt_results = _search_youtube_sync(search_query, max_results=5)
-        if not yt_results and title:
-            yt_results = _search_youtube_sync(title, max_results=5)
-        if not yt_results and heard_text:
-            yt_results = _search_youtube_sync(heard_text[:80], max_results=5)
+    sq_single = str(parsed.get("search_query") or "").strip()
+    if sq_single:
+        queries.append(sq_single)
+
+    if title and artist:
+        queries.insert(0, f"{artist} - {title} song")
+    elif title:
+        queries.insert(0, f"{title} Myanmar song lyrics")
+
+    if heard_text:
+        queries.append(f"{heard_text[:85]} lyrics")
+        queries.append(f"{heard_text[:85]} song")
+
+    hint = f"{title} {artist} {heard_text}"
+    yt_results = _search_music_candidates_sync(queries, hint_text=hint, max_results=5) if queries else []
 
     return {
         "found": bool(parsed.get("found") or title or yt_results),
         "title": title,
         "artist": artist,
         "heard_text": heard_text,
-        "search_query": search_query,
+        "search_query": queries[0] if queries else "",
         "source": "Gemini AI Audio",
         "ai_debug": ai_debug,
         "yt_results": yt_results,
@@ -2313,6 +2477,15 @@ async def send_song_identification_results(
         if idx > 1:
             btn_t = item["title"][:34] + ("…" if len(item["title"]) > 34 else "")
             buttons.append([InlineKeyboardButton(text=f"{idx}. {btn_t}{dur_p}", callback_data=f"pick|{lid}")])
+
+    if heard_text and len(heard_text) >= 4:
+        if len(user_search_queries) >= 300:
+            user_search_queries.pop(next(iter(user_search_queries)), None)
+        hq_key = uuid.uuid4().hex[:8]
+        user_search_queries[hq_key] = f"{heard_text[:90]} song"
+        buttons.append(
+            [InlineKeyboardButton(text="🔎 ကြားရတဲ့စာသားနဲ့ YouTube ပြန်ရှာမယ်", callback_data=f"yt_q|{hq_key}")]
+        )
 
     if extra_buttons:
         buttons.extend(extra_buttons)
@@ -2499,16 +2672,34 @@ async def handle_voice_search(message: Message, media_id: str):
                 await safe_edit_text("🤖 Gemini AI နဲ့ အသံ/သီချင်းစာသား နားထောင်ပြီး ရှာနေပါတယ်...", chat_id, status_msg.message_id)
                 ai_path = in_path
                 ai_mime = "audio/ogg"
-                in_size = os.path.getsize(in_path) if os.path.exists(in_path) else 0
 
-                if has_ffmpeg and (dur_hint > 35 or in_size > 2.5 * 1024 * 1024):
+                # 75 စက္ကန့်အထိ အပြည့်ယူပြီး မိုက်ခရိုဖုန်း ဆူညံသံလျှော့ + အသံကြည်အောင် (44.1kHz 96k) ရှင်းပေးမည်
+                if has_ffmpeg:
                     ai_clip = os.path.join(DOWNLOAD_DIR, f"{prefix}ai.mp3")
-                    ok_ai, _ = await asyncio.to_thread(
-                        _run_ffmpeg_sync,
-                        ["ffmpeg", "-y", "-i", in_path, "-t", "30", "-vn", "-ac", "1", "-ar", "22050", "-c:a", "libmp3lame", "-b:a", "64k", "-threads", "1", ai_clip],
-                        30,
-                    )
-                    if ok_ai and os.path.exists(ai_clip):
+                    ff_cmd = [
+                        "ffmpeg",
+                        "-y",
+                        "-i",
+                        in_path,
+                        "-t",
+                        "75",
+                        "-vn",
+                        "-af",
+                        "highpass=f=80,dynaudnorm=f=150:g=15",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "44100",
+                        "-c:a",
+                        "libmp3lame",
+                        "-b:a",
+                        "96k",
+                        "-threads",
+                        "1",
+                        ai_clip,
+                    ]
+                    ok_ai, _ = await asyncio.to_thread(_run_ffmpeg_sync, ff_cmd, 35)
+                    if ok_ai and os.path.exists(ai_clip) and os.path.getsize(ai_clip) <= 3.5 * 1024 * 1024:
                         ai_path = ai_clip
                         ai_mime = "audio/mp3"
 
@@ -4429,9 +4620,10 @@ async def handle_aicheck_cmd(message: Message):
     def _test_ai_sync():
         t0 = time.time()
         parsed, dbg = _call_gemini_generate_sync(
-            'Identify the Myanmar song for lyric "ငါကမင်းရဲ့ ဘဝမှာ အစားထိုး ခဏပါပဲ". '
-            'Return JSON: {"found": true, "title": "...", "artist": "..."}',
-            timeout=20,
+            'Use Google Search to identify the exact Myanmar song and singer for lyric "ငါကမင်းရဲ့ ဘဝမှာ အစားထိုး ခဏပါပဲ". '
+            'Return ONLY JSON: {"found": true, "title": "...", "artist": "..."}',
+            use_search=True,
+            timeout=22,
         )
         ms = int((time.time() - t0) * 1000)
         return parsed, dbg, ms
@@ -5396,6 +5588,38 @@ async def handle_callbacks(call: CallbackQuery):
             reply_markup=build_main_menu(lid),
             parse_mode=ParseMode.HTML,
         )
+        return
+
+    # Direct YouTube Music Search from heard voice lyrics button
+    if parts[0] == "yt_q" and len(parts) == 2:
+        if call.message.chat.type == "private" and not await is_user_allowed(call.from_user):
+            await call.answer("❌ Channel ကို အရင် Join ပါ!", show_alert=True)
+            await send_force_sub_prompt(chat_id)
+            return
+        q_text = user_search_queries.get(parts[1])
+        if not q_text:
+            await call.answer("⚠️ ရှာဖွေမှု သက်တမ်းကုန်သွားပါပြီ။", show_alert=True)
+            return
+        await call.answer("🔎 YouTube မှာ တိုက်ရိုက်ရှာနေပါတယ်...")
+
+        async def _run_direct_yt_q():
+            await safe_edit_text(
+                f"🔎 <b>{html.escape(q_text[:80])}</b> ကို YouTube မှာ ရှာနေပါတယ်...",
+                chat_id,
+                msg_id,
+                parse_mode=ParseMode.HTML,
+            )
+            async with extract_semaphore:
+                yt_list = await asyncio.to_thread(_search_music_candidates_sync, [q_text, q_text.replace(" song", " lyrics")], q_text, 5)
+            await send_song_identification_results(
+                chat_id,
+                user_id,
+                msg_id,
+                {"title": "", "artist": "", "source": "YouTube Direct", "yt_results": yt_list},
+                "🔎 <b>ကြားရတဲ့စာသားဖြင့် ရှာဖွေမှု ရလဒ်များ</b>",
+            )
+
+        asyncio.create_task(_run_direct_yt_q())
         return
 
     # Re-run Search Query via Lyrics AI
