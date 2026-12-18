@@ -113,6 +113,14 @@ GEMINI_API_KEYS: list[str] = _parse_gemini_keys_raw(
 GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else ""
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip()
 GEMINI_USE_WARP = os.getenv("GEMINI_USE_WARP", "auto").strip().lower()  # auto | 1 (always WARP) | 0 (direct only)
+
+# GramADS Bot Monetization (Optional — Configure via .env or /setads)
+GRAMADS_TOKEN = os.getenv("GRAMADS_TOKEN", "").strip()
+GRAMADS_FREQ = max(1, int(os.getenv("GRAMADS_FREQ", "3")))
+GRAMADS_ENABLED = os.getenv("GRAMADS_ENABLED", "1").strip().lower() not in ("0", "false", "off", "no")
+
+# Lyric Card Branding Footer
+LYRIC_CARD_CHANNEL_TEXT = os.getenv("LYRIC_CARD_CHANNEL", CHANNEL_URL.replace("https://", "").replace("http://", "")).strip() or "t.me/MelodyScript"
 # ==============================================================================
 
 try:
@@ -203,6 +211,7 @@ pending_broadcasts: dict[str, dict] = {}
 pending_start_payloads: dict[int, str] = {}
 pending_referrers: dict[int, int] = {}
 pending_trim_sessions: dict[int, dict] = {}
+pending_tag_sessions: dict[int, dict] = {}
 user_media_items: dict[str, dict] = {}
 known_file_titles: dict[str, dict] = {}
 user_playlists: dict[str, dict] = {}
@@ -222,8 +231,16 @@ lyrics_search_hits = 0
 voice_search_hits = 0
 artist_search_hits = 0
 lyrics_fetch_hits = 0
+lyric_card_hits = 0
+yt_summary_hits = 0
+favorites_hits = 0
+gramads_sent_hits = 0
 user_artist_lists: dict[str, dict] = {}
 lyrics_text_cache: dict[str, dict] = {}
+lyric_card_store: dict[str, dict] = {}
+summary_text_cache: dict[str, dict] = {}
+user_favorites: dict[int, list[dict]] = {}
+gramads_user_counters: dict[int, int] = {}
 user_search_queries: dict[str, str] = {}
 gemini_key_lock = threading.Lock()
 gemini_rr_index = 0
@@ -649,6 +666,20 @@ def sync_users_from_firestore(client) -> int:
                 "downloads": int(data.get("downloads") or 0),
                 "referred_by": data.get("referred_by"),
             }
+            raw_favs = data.get("favorites")
+            if isinstance(raw_favs, list) and raw_favs:
+                clean_favs = []
+                for it in raw_favs[:30]:
+                    if isinstance(it, dict) and it.get("url"):
+                        clean_favs.append(
+                            {
+                                "id": str(it.get("id") or uuid.uuid4().hex[:8])[:12],
+                                "url": str(it.get("url")),
+                                "title": str(it.get("title") or "Saved Track")[:90],
+                            }
+                        )
+                if clean_favs:
+                    user_favorites[uid] = clean_favs
 
     with users_lock:
         all_users.update(loaded_all)
@@ -727,6 +758,19 @@ def init_database() -> bool:
                             globals()["daily_download_limit"] = loaded_limit
             except Exception as se:
                 print(f"[Firestore Security Load Error]: {se}")
+
+            try:
+                ads_doc = client.collection("bot_meta").document("ads").get()
+                if ads_doc.exists:
+                    ads_data = ads_doc.to_dict() or {}
+                    if ads_data.get("token") and not globals().get("GRAMADS_TOKEN"):
+                        globals()["GRAMADS_TOKEN"] = str(ads_data["token"]).strip()
+                    if isinstance(ads_data.get("freq"), int) and ads_data["freq"] >= 1:
+                        globals()["GRAMADS_FREQ"] = ads_data["freq"]
+                    if isinstance(ads_data.get("enabled"), bool):
+                        globals()["GRAMADS_ENABLED"] = ads_data["enabled"]
+            except Exception as ae:
+                print(f"[Firestore Ads Settings Load Error]: {ae}")
 
             firestore_db = client
             db_status_msg = f"✅ Firebase Firestore ({src})"
@@ -870,6 +914,171 @@ def _save_security_firestore_sync(banned_snapshot: dict[str, str], limit_val: in
         )
     except Exception as e:
         print(f"[Firestore Security Save Error]: {e}")
+
+
+def _save_ads_firestore_sync(token: str, enabled: bool, freq: int):
+    if firestore_db is None:
+        return
+    try:
+        firestore_db.collection("bot_meta").document("ads").set(
+            {
+                "token": token,
+                "enabled": enabled,
+                "freq": freq,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            },
+            merge=True,
+        )
+    except Exception as e:
+        print(f"[Firestore Ads Save Error]: {e}")
+
+
+async def _send_gramads_post_async(chat_id: int, token: str) -> tuple[bool, int, str]:
+    try:
+        timeout = aiohttp.ClientTimeout(total=8)
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                "https://api.gramads.net/ad/SendPost",
+                headers=headers,
+                json={"SendToChatId": int(chat_id)},
+            ) as resp:
+                body = (await resp.text())[:200]
+                return (200 <= resp.status < 300), resp.status, body
+    except Exception as e:
+        return False, 0, str(e)[:150]
+
+
+def maybe_show_gramads(chat_id: int, user_id: int):
+    """Non-blocking GramADS impression trigger every GRAMADS_FREQ downloads in private chats (skips owners)."""
+    if not GRAMADS_ENABLED or not GRAMADS_TOKEN:
+        return
+    if chat_id <= 0 or user_id in OWNER_IDS:
+        return
+    with users_lock:
+        cnt = gramads_user_counters.get(user_id, 0) + 1
+        gramads_user_counters[user_id] = cnt
+        if len(gramads_user_counters) > 5000:
+            gramads_user_counters.pop(next(iter(gramads_user_counters)), None)
+    if cnt % max(1, GRAMADS_FREQ) != 0:
+        return
+
+    token_snap = GRAMADS_TOKEN
+
+    async def _fire():
+        global gramads_sent_hits
+        await asyncio.sleep(1.2)
+        ok, status_code, body = await _send_gramads_post_async(chat_id, token_snap)
+        if ok:
+            gramads_sent_hits += 1
+        elif status_code not in (0, 204):
+            print(f"[GramADS Skip HTTP {status_code}]: {body[:120]}")
+
+    asyncio.create_task(_fire())
+
+
+def _save_user_favorites_firestore_sync(user_id: int, fav_list: list[dict]):
+    if firestore_db is None:
+        return
+    try:
+        firestore_db.collection("bot_users").document(str(user_id)).set(
+            {
+                "favorites": fav_list[:30],
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            },
+            merge=True,
+        )
+    except Exception as e:
+        print(f"[Firestore Favorites Save Error]: {e}")
+
+
+def add_user_favorite(user_id: int, url: str, title: str = "") -> tuple[bool, int]:
+    """Adds track/video to user's favorites (max 30). Returns (added_newly, total_count)."""
+    global favorites_hits
+    norm_u = normalize_url_for_cache(url)
+    yt_id = extract_youtube_id(url) if is_youtube_url(url) else None
+    clean_t = clean_media_title(title) or (f"YouTube ({yt_id})" if yt_id else "Saved Media")
+
+    with users_lock:
+        cur = list(user_favorites.get(user_id) or [])
+        for existing in cur:
+            ex_u = existing.get("url") or ""
+            if yt_id and is_youtube_url(ex_u) and extract_youtube_id(ex_u) == yt_id:
+                return False, len(cur)
+            if normalize_url_for_cache(ex_u) == norm_u:
+                return False, len(cur)
+        new_item = {
+            "id": uuid.uuid4().hex[:8],
+            "url": url,
+            "title": clean_t[:90],
+        }
+        cur.insert(0, new_item)
+        if len(cur) > 30:
+            cur = cur[:30]
+        user_favorites[user_id] = cur
+        snap = list(cur)
+
+    favorites_hits += 1
+    if firestore_db is not None:
+        asyncio.create_task(asyncio.to_thread(_save_user_favorites_firestore_sync, user_id, snap))
+    return True, len(snap)
+
+
+def remove_user_favorite(user_id: int, fav_id: str) -> bool:
+    with users_lock:
+        cur = list(user_favorites.get(user_id) or [])
+        new_list = [it for it in cur if it.get("id") != fav_id]
+        if len(new_list) == len(cur):
+            return False
+        user_favorites[user_id] = new_list
+        snap = list(new_list)
+    if firestore_db is not None:
+        asyncio.create_task(asyncio.to_thread(_save_user_favorites_firestore_sync, user_id, snap))
+    return True
+
+
+def render_favorites_page(user_id: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    with users_lock:
+        items = list(user_favorites.get(user_id) or [])
+    if not items:
+        return (
+            "❤️ <b>ကိုယ်ပိုင် Playlist (Favorites)</b>\n\n"
+            "သိမ်းထားတဲ့ သီချင်း / ဗီဒီယို မရှိသေးပါဘူး။\n\n"
+            "👉 သီချင်းရှာပြီး (သို့) Link ပို့ပြီး <b>❤️ Save</b> ခလုတ်ကို နှိပ်သိမ်းထားရင် ဒီနေရာကနေ အချိန်မရွေး ၁ ချက်တည်းနဲ့ ပြန်ဖွင့်/ပြန်ဒေါင်းနိုင်ပါတယ်။",
+            InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg")]]),
+        )
+
+    per_page = 8
+    total_pages = max(1, (len(items) + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    chunk = items[start : start + per_page]
+
+    lines = [
+        f"❤️ <b>ကိုယ်ပိုင် Playlist (Favorites)</b>",
+        f"📄 စာမျက်နှာ {page + 1}/{total_pages} (စုစုပေါင်း {len(items)} ပုဒ် / အများဆုံး 30)\n",
+    ]
+    buttons = []
+    for offset, it in enumerate(chunk):
+        idx = start + offset + 1
+        t = it.get("title") or "Saved Track"
+        lines.append(f"<b>{idx}.</b> {html.escape(t[:68])}")
+        btn_lbl = f"{idx}. {t[:36]}{'…' if len(t) > 36 else ''}"
+        buttons.append([InlineKeyboardButton(text=btn_lbl, callback_data=f"fav|open|{it['id']}|{page}")])
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="◀️ ရှေ့", callback_data=f"fav|page|{page - 1}"))
+    if page < total_pages - 1:
+        nav.append(InlineKeyboardButton(text="နောက် ▶️", callback_data=f"fav|page|{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg")])
+    lines.append("\n👇 ဖွင့်ချင် / ဒေါင်းချင်တဲ့ သီချင်းကို နှိပ်ရွေးပါ:")
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 def is_user_banned(user_id: int) -> bool:
@@ -1273,6 +1482,7 @@ async def try_send_cached_media(
 
         cache_hits += 1
         record_download_stat(user_id)
+        maybe_show_gramads(chat_id, user_id)
         if firestore_db is not None:
             asyncio.create_task(asyncio.to_thread(_increment_cache_hit_firestore_sync, cache_key))
         try:
@@ -1298,6 +1508,7 @@ async def upload_via_telethon(
     mode: str,
     caption: str,
     info: dict | None,
+    thumb_path: str | None = None,
 ) -> tuple[str | None, str]:
     global telethon_status_msg
 
@@ -1382,6 +1593,7 @@ async def upload_via_telethon(
                 entity,
                 file_path,
                 caption=caption,
+                thumb=thumb_path if (thumb_path and os.path.exists(thumb_path)) else None,
                 supports_streaming=(mode != "mp3"),
                 attributes=attributes or None,
                 part_size_kb=512,
@@ -2805,7 +3017,12 @@ async def send_song_identification_results(
             InlineKeyboardButton(text="🎬 #1 Video (MP4)", callback_data=f"menu|video|{top_lid}"),
         ]
     )
-    buttons.append([InlineKeyboardButton(text="📜 #1 သီချင်းစာသား ကြည့်မယ်", callback_data=f"dl|lyrics|full|{top_lid}")])
+    buttons.append(
+        [
+            InlineKeyboardButton(text="📜 #1 သီချင်းစာသား", callback_data=f"dl|lyrics|full|{top_lid}"),
+            InlineKeyboardButton(text="❤️ Save", callback_data=f"fav|add|{top_lid}"),
+        ]
+    )
 
     for idx, item in enumerate(yt_results[:5], start=1):
         lid = top_lid if idx == 1 else store_user_link(item["url"], title=item["title"])
@@ -4417,6 +4634,505 @@ def _split_lyrics_chunks(header_html: str, lyrics_text: str, footer_html: str = 
     return chunks
 
 
+# ================= 1-Tap 2-Column Lyric Card Generator =================
+LYRIC_CARD_THEMES = (
+    {"bg1": "#111827", "bg2": "#1e293b", "glow": "#38bdf8", "accent": "#7dd3fc", "text": "#f8fafc", "muted": "#94a3b8"},
+    {"bg1": "#0b1f1c", "bg2": "#133a32", "glow": "#34d399", "accent": "#6ee7b7", "text": "#f0fdf4", "muted": "#99d5c9"},
+    {"bg1": "#1f1419", "bg2": "#3a1d2a", "glow": "#f472b6", "accent": "#fbcfe8", "text": "#fdf2f8", "muted": "#d8a8be"},
+    {"bg1": "#1c1510", "bg2": "#352418", "glow": "#f59e0b", "accent": "#fde68a", "text": "#fffbeb", "muted": "#d6be9c"},
+    {"bg1": "#161326", "bg2": "#282048", "glow": "#a78bfa", "accent": "#ddd6fe", "text": "#f5f3ff", "muted": "#b8add9"},
+)
+
+
+def _wrap_lyric_line_for_card(line: str, max_units: int = 34) -> list[str]:
+    txt = (line or "").strip()
+    if not txt:
+        return [""]
+
+    def _visual_units(s: str) -> float:
+        u = 0.0
+        for ch in s:
+            cp = ord(ch)
+            if 0x102B <= cp <= 0x103E or 0x1056 <= cp <= 0x1059:
+                u += 0.15
+            elif 0x1000 <= cp <= 0x109F:
+                u += 1.05
+            else:
+                u += 0.72
+        return u
+
+    if _visual_units(txt) <= max_units:
+        return [txt]
+
+    words = txt.split(" ")
+    if len(words) >= 2:
+        out: list[str] = []
+        cur = ""
+        for w in words:
+            cand = f"{cur} {w}".strip() if cur else w
+            if cur and _visual_units(cand) > max_units:
+                out.append(cur)
+                cur = w
+            else:
+                cur = cand
+        if cur:
+            out.append(cur)
+        return out
+
+    mid = len(txt) // 2
+    split_pos = mid
+    for delta in range(0, min(10, mid)):
+        for cand_pos in (mid + delta, mid - delta):
+            if 4 < cand_pos < len(txt) - 3:
+                cp = ord(txt[cand_pos])
+                if not (0x102B <= cp <= 0x103E or cp == 0x1039):
+                    split_pos = cand_pos
+                    break
+        else:
+            continue
+        break
+    return [txt[:split_pos].strip(), txt[split_pos:].strip()]
+
+
+def _split_lyrics_two_columns(lyrics_text: str, max_units: int = 34) -> tuple[list[str], list[str]]:
+    raw_stanzas = [s.strip() for s in re.split(r"\n\s*\n+", (lyrics_text or "").strip()) if s.strip()]
+    wrapped_stanzas: list[list[str]] = []
+    for st in raw_stanzas:
+        st_lines: list[str] = []
+        for raw_ln in st.splitlines():
+            st_lines.extend(_wrap_lyric_line_for_card(raw_ln, max_units=max_units))
+        if st_lines:
+            wrapped_stanzas.append(st_lines)
+
+    if not wrapped_stanzas:
+        return [], []
+
+    if len(wrapped_stanzas) == 1:
+        all_l = wrapped_stanzas[0]
+        if len(all_l) <= 14:
+            return all_l, []
+        mid = (len(all_l) + 1) // 2
+        return all_l[:mid], all_l[mid:]
+
+    st_weights = [len(st) + 1 for st in wrapped_stanzas]
+    best_idx = 1
+    best_score = 10**9
+    for cut in range(1, len(wrapped_stanzas)):
+        left_h = sum(st_weights[:cut]) - 1
+        right_h = sum(st_weights[cut:]) - 1
+        sc = max(left_h, right_h) * 10 + abs(left_h - right_h)
+        if sc < best_score:
+            best_score = sc
+            best_idx = cut
+
+    def _flatten(st_list: list[list[str]]) -> list[str]:
+        res: list[str] = []
+        for idx_s, st in enumerate(st_list):
+            if idx_s > 0:
+                res.append("")
+            res.extend(st)
+        return res
+
+    return _flatten(wrapped_stanzas[:best_idx]), _flatten(wrapped_stanzas[best_idx:])
+
+
+def _build_lyric_card_svg(title: str, artist: str, lyrics_text: str, footer_text: str = "") -> tuple[str, int, int]:
+    """Builds a high-resolution, 2-column Lyric Card SVG with balanced typography and zero overflow."""
+    clean_title = clean_media_title(title) or "Lyrics"
+    clean_artist = (artist or "").strip()
+    if not clean_artist and " - " in clean_title:
+        p1, p2 = clean_title.split(" - ", 1)
+        if len(p1.strip()) <= 36 and len(p2.strip()) >= 2:
+            clean_artist = p1.strip()
+            clean_title = p2.strip()
+
+    theme_idx = int(hashlib.sha256(clean_title.encode("utf-8")).hexdigest()[:6], 16) % len(LYRIC_CARD_THEMES)
+    th = LYRIC_CARD_THEMES[theme_idx]
+
+    left_lines, right_lines = _split_lyrics_two_columns(lyrics_text, max_units=33)
+    max_col_lines = max(len(left_lines), len(right_lines), 1)
+    single_col = len(right_lines) == 0
+
+    if max_col_lines <= 18:
+        font_sz = 27
+        line_h = 46
+        stanza_gap = 24
+    elif max_col_lines <= 28:
+        font_sz = 24
+        line_h = 40
+        stanza_gap = 20
+    elif max_col_lines <= 40:
+        font_sz = 21
+        line_h = 35
+        stanza_gap = 16
+    else:
+        font_sz = 19
+        line_h = 31
+        stanza_gap = 14
+
+    def _col_pixel_height(col_lines: list[str]) -> int:
+        h = 0
+        for ln in col_lines:
+            h += stanza_gap if not ln else line_h
+        return h
+
+    body_h = max(_col_pixel_height(left_lines), _col_pixel_height(right_lines), 300)
+    width = 1280
+    header_h = 250 if clean_artist else 210
+    footer_h = 150
+    height = max(1440, header_h + body_h + footer_h + 70)
+    height = min(height, 2600)
+
+    font_stack = "'Pyidaungsu', 'Padauk', 'Noto Sans Myanmar', 'Myanmar Text', 'DejaVu Sans', sans-serif"
+    title_font_sz = 50 if len(clean_title) <= 24 else (40 if len(clean_title) <= 40 else 32)
+    footer_main = (footer_text or LYRIC_CARD_CHANNEL_TEXT or "t.me/MelodyScript").strip()
+    footer_sub = f"@{BOT_USERNAME}" if BOT_USERNAME else "Lyric Card"
+
+    svg_parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        "<defs>",
+        f'  <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">',
+        f'    <stop offset="0%" stop-color="{th["bg1"]}"/>',
+        f'    <stop offset="100%" stop-color="{th["bg2"]}"/>',
+        "  </linearGradient>",
+        '  <radialGradient id="glowTop" cx="20%" cy="12%" r="55%">',
+        f'    <stop offset="0%" stop-color="{th["glow"]}" stop-opacity="0.24"/>',
+        f'    <stop offset="100%" stop-color="{th["glow"]}" stop-opacity="0"/>',
+        "  </radialGradient>",
+        '  <radialGradient id="glowBot" cx="85%" cy="88%" r="50%">',
+        f'    <stop offset="0%" stop-color="{th["glow"]}" stop-opacity="0.18"/>',
+        f'    <stop offset="100%" stop-color="{th["glow"]}" stop-opacity="0"/>',
+        "  </radialGradient>",
+        "</defs>",
+        f'<rect width="{width}" height="{height}" fill="url(#bgGrad)"/>',
+        f'<rect width="{width}" height="{height}" fill="url(#glowTop)"/>',
+        f'<rect width="{width}" height="{height}" fill="url(#glowBot)"/>',
+        f'<rect x="44" y="44" width="{width - 88}" height="{height - 88}" rx="34" fill="#ffffff" fill-opacity="0.035" stroke="#ffffff" stroke-opacity="0.10" stroke-width="2"/>',
+        f'<text x="{width // 2}" y="132" text-anchor="middle" fill="{th["text"]}" font-family="{font_stack}" font-size="{title_font_sz}" font-weight="700">{html.escape(clean_title[:60])}</text>',
+    ]
+    if clean_artist:
+        svg_parts.append(
+            f'<text x="{width // 2}" y="182" text-anchor="middle" fill="{th["accent"]}" font-family="{font_stack}" font-size="28" font-weight="500">{html.escape(clean_artist[:60])}</text>'
+        )
+    div_y = header_h - 24
+    svg_parts.append(
+        f'<line x1="120" y1="{div_y}" x2="{width - 120}" y2="{div_y}" stroke="{th["accent"]}" stroke-opacity="0.28" stroke-width="2"/>'
+    )
+
+    body_top = header_h + 24
+    if single_col:
+        y = body_top
+        for ln in left_lines:
+            if not ln:
+                y += stanza_gap
+                continue
+            svg_parts.append(
+                f'<text x="{width // 2}" y="{y}" text-anchor="middle" fill="{th["text"]}" fill-opacity="0.95" font-family="{font_stack}" font-size="{font_sz}">{html.escape(ln)}</text>'
+            )
+            y += line_h
+    else:
+        svg_parts.append(
+            f'<line x1="{width // 2}" y1="{body_top - 10}" x2="{width // 2}" y2="{height - footer_h - 10}" stroke="#ffffff" stroke-opacity="0.09" stroke-width="1.5"/>'
+        )
+        left_x = 92
+        right_x = (width // 2) + 46
+        y = body_top
+        for ln in left_lines:
+            if not ln:
+                y += stanza_gap
+                continue
+            svg_parts.append(
+                f'<text x="{left_x}" y="{y}" text-anchor="start" fill="{th["text"]}" fill-opacity="0.95" font-family="{font_stack}" font-size="{font_sz}">{html.escape(ln)}</text>'
+            )
+            y += line_h
+        y = body_top
+        for ln in right_lines:
+            if not ln:
+                y += stanza_gap
+                continue
+            svg_parts.append(
+                f'<text x="{right_x}" y="{y}" text-anchor="start" fill="{th["text"]}" fill-opacity="0.95" font-family="{font_stack}" font-size="{font_sz}">{html.escape(ln)}</text>'
+            )
+            y += line_h
+
+    foot_line_y = height - footer_h + 18
+    svg_parts.append(
+        f'<line x1="220" y1="{foot_line_y}" x2="{width - 220}" y2="{foot_line_y}" stroke="{th["accent"]}" stroke-opacity="0.20" stroke-width="1.5"/>'
+    )
+    svg_parts.append(
+        f'<text x="{width // 2}" y="{foot_line_y + 46}" text-anchor="middle" fill="{th["accent"]}" font-family="{font_stack}" font-size="25" font-weight="700">{html.escape(footer_main)}</text>'
+    )
+    svg_parts.append(
+        f'<text x="{width // 2}" y="{foot_line_y + 80}" text-anchor="middle" fill="{th["muted"]}" font-family="{font_stack}" font-size="19">{html.escape(footer_sub)}</text>'
+    )
+    svg_parts.append("</svg>")
+    return "\n".join(svg_parts), width, height
+
+
+def _find_myanmar_font_path() -> str | None:
+    candidates = [
+        "fonts/myanmar.ttf",
+        "fonts/Pyidaungsu.ttf",
+        "fonts/Padauk-Regular.ttf",
+        "fonts/NotoSansMyanmar-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansMyanmar-Regular.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansMyanmar-Regular.ttf",
+        "/usr/share/fonts/truetype/padauk/Padauk-Regular.ttf",
+        "/usr/share/fonts/truetype/padauk/PadaukBook-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def _generate_lyric_card_png_sync(title: str, artist: str, lyrics_text: str, out_png_path: str) -> tuple[bool, str]:
+    """Renders 2-column Lyric Card PNG with proper Burmese Unicode shaping (rsvg-convert -> chromium -> cairosvg -> weasyprint -> Pillow)."""
+    svg_xml, width, height = _build_lyric_card_svg(title, artist, lyrics_text)
+    svg_path = out_png_path + ".svg"
+    try:
+        with open(svg_path, "w", encoding="utf-8") as f:
+            f.write(svg_xml)
+
+        # 1) rsvg-convert (librsvg2-bin — uses Pango + HarfBuzz, 100% perfect Burmese shaping!)
+        rsvg_bin = shutil.which("rsvg-convert")
+        if rsvg_bin:
+            res = subprocess.run(
+                [rsvg_bin, "-w", str(width), "-h", str(height), "-f", "png", "-o", out_png_path, svg_path],
+                capture_output=True,
+                text=True,
+                timeout=25,
+            )
+            if res.returncode == 0 and os.path.exists(out_png_path) and os.path.getsize(out_png_path) > 2048:
+                return True, "rsvg-convert"
+
+        # 2) Headless Chromium / Chrome (if installed)
+        chrome_bin = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
+        if chrome_bin:
+            html_path = out_png_path + ".html"
+            with open(html_path, "w", encoding="utf-8") as hf:
+                hf.write(f"<!doctype html><html><body style='margin:0;overflow:hidden'>{svg_xml}</body></html>")
+            try:
+                res = subprocess.run(
+                    [
+                        chrome_bin,
+                        "--headless",
+                        "--no-sandbox",
+                        "--disable-gpu",
+                        f"--window-size={width},{height}",
+                        f"--screenshot={out_png_path}",
+                        f"file://{os.path.abspath(html_path)}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if res.returncode == 0 and os.path.exists(out_png_path) and os.path.getsize(out_png_path) > 2048:
+                    return True, "chromium"
+            finally:
+                if os.path.exists(html_path):
+                    try:
+                        os.remove(html_path)
+                    except Exception:
+                        pass
+
+        # 3) cairosvg (Python library if installed)
+        try:
+            import cairosvg
+
+            cairosvg.svg2png(bytestring=svg_xml.encode("utf-8"), write_to=out_png_path, output_width=width, output_height=height)
+            if os.path.exists(out_png_path) and os.path.getsize(out_png_path) > 2048:
+                return True, "cairosvg"
+        except Exception:
+            pass
+
+        # 4) weasyprint + pypdfium2 (uses Pango + HarfBuzz!)
+        try:
+            import weasyprint
+            import pypdfium2 as pdfium
+
+            pdf_path = out_png_path + ".pdf"
+            html_doc = (
+                f"<!doctype html><html><head><style>@page{{size:{width}px {height}px;margin:0;}}body{{margin:0;}}</style></head>"
+                f"<body>{svg_xml}</body></html>"
+            )
+            weasyprint.HTML(string=html_doc).write_pdf(pdf_path)
+            pdf = pdfium.PdfDocument(pdf_path)
+            pil_img = pdf[0].render(scale=1.0).to_pil()
+            pil_img.save(out_png_path, "PNG")
+            pdf.close()
+            try:
+                os.remove(pdf_path)
+            except Exception:
+                pass
+            if os.path.exists(out_png_path) and os.path.getsize(out_png_path) > 2048:
+                return True, "weasyprint"
+        except Exception:
+            pass
+
+        # 5) Pillow fallback
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+
+            img = Image.new("RGB", (width, height), (17, 24, 39))
+            draw = ImageDraw.Draw(img)
+            font_path = _find_myanmar_font_path()
+            if font_path:
+                f_title = ImageFont.truetype(font_path, 42)
+                f_artist = ImageFont.truetype(font_path, 26)
+                f_body = ImageFont.truetype(font_path, 22)
+                f_foot = ImageFont.truetype(font_path, 22)
+            else:
+                f_title = f_artist = f_body = f_foot = ImageFont.load_default()
+
+            draw.rounded_rectangle([44, 44, width - 44, height - 44], radius=32, outline=(70, 90, 120), width=2)
+            draw.text((width // 2, 115), (clean_media_title(title) or "Lyrics")[:55], fill=(248, 250, 252), font=f_title, anchor="mm")
+            if artist:
+                draw.text((width // 2, 168), artist[:55], fill=(125, 211, 252), font=f_artist, anchor="mm")
+            left_l, right_l = _split_lyrics_two_columns(lyrics_text, max_units=33)
+            y = 240
+            for ln in left_l:
+                if not ln:
+                    y += 18
+                    continue
+                draw.text((92, y), ln, fill=(241, 245, 249), font=f_body)
+                y += 36
+            y = 240
+            for ln in right_l:
+                if not ln:
+                    y += 18
+                    continue
+                draw.text((width // 2 + 46, y), ln, fill=(241, 245, 249), font=f_body)
+                y += 36
+            draw.text((width // 2, height - 85), LYRIC_CARD_CHANNEL_TEXT, fill=(125, 211, 252), font=f_foot, anchor="mm")
+            img.save(out_png_path, "PNG")
+            if os.path.exists(out_png_path) and os.path.getsize(out_png_path) > 2048:
+                return True, "pillow"
+        except Exception as pe:
+            return False, f"No renderer (install librsvg2-bin fonts-noto-core): {str(pe)[:100]}"
+
+        return False, "No SVG/PNG renderer found (install librsvg2-bin fonts-noto-core)"
+    finally:
+        if os.path.exists(svg_path):
+            try:
+                os.remove(svg_path)
+            except Exception:
+                pass
+
+
+def _store_lyric_card_entry(title: str, artist: str, lyrics_text: str) -> str:
+    with cache_lock:
+        if len(lyric_card_store) >= 150:
+            lyric_card_store.pop(next(iter(lyric_card_store)), None)
+        cid = uuid.uuid4().hex[:8]
+        lyric_card_store[cid] = {
+            "title": (title or "Lyrics")[:100],
+            "artist": (artist or "")[:80],
+            "lyrics": lyrics_text,
+        }
+    return cid
+
+
+async def handle_generate_lyric_card(chat_id: int, user_id: int, title: str, artist: str, lyrics_text: str):
+    global lyric_card_hits
+    status_msg = await bot.send_message(chat_id, "🎨 2-Column Lyric Card ပုံ ဖန်တီးနေပါတယ်...")
+    out_png = os.path.join(DOWNLOAD_DIR, f"lcard_{chat_id}_{uuid.uuid4().hex[:6]}.png")
+    try:
+        async with photo_semaphore:
+            ok, info_str = await asyncio.to_thread(_generate_lyric_card_png_sync, title, artist, lyrics_text, out_png)
+        if not ok or not os.path.exists(out_png):
+            msg = "❌ Lyric Card ပုံထုတ်စနစ် Server မှာ မချိတ်ဆက်ရသေးပါ။"
+            if user_id in OWNER_IDS:
+                msg += (
+                    f"\n\n🛠 Owner VPS Setup (1-Line):\n"
+                    f"<code>apt-get update && apt-get install -y librsvg2-bin fonts-noto-core</code>\n"
+                    f"Debug: <code>{html.escape(info_str[:180])}</code>"
+                )
+            await safe_edit_text(msg, chat_id, status_msg.message_id, parse_mode=ParseMode.HTML)
+            return
+
+        cap_title = f"{artist} - {title}" if artist else title
+        await bot.send_photo(
+            chat_id,
+            photo=FSInputFile(out_png, filename=sanitize_filename(f"{cap_title} LyricCard", "png", "LyricCard")),
+            caption=f"🎨 <b>{html.escape(cap_title[:100])}</b>\n📜 Lyric Card{bot_signature()}",
+            parse_mode=ParseMode.HTML,
+        )
+        lyric_card_hits += 1
+        record_download_stat(user_id)
+        try:
+            await bot.delete_message(chat_id, status_msg.message_id)
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"[Lyric Card Error]: {e}")
+        await safe_edit_text("❌ Lyric Card ပုံထုတ်ရာတွင် အမှားဖြစ်သွားပါတယ်။", chat_id, status_msg.message_id)
+    finally:
+        if os.path.exists(out_png):
+            try:
+                os.remove(out_png)
+            except Exception:
+                pass
+        free_memory()
+
+
+# ================= Firestore Persistent Lyrics & Summary Cache =================
+def _fetch_lyrics_cache_firestore_sync(cache_key: str) -> dict | None:
+    if firestore_db is None or not cache_key:
+        return None
+    try:
+        doc = firestore_db.collection("lyrics_cache").document(cache_key).get()
+        if doc.exists:
+            data = doc.to_dict() or {}
+            if data.get("lyrics"):
+                return data
+    except Exception as e:
+        print(f"[Lyrics Firestore Read Error]: {e}")
+    return None
+
+
+def _save_lyrics_cache_firestore_sync(cache_key: str, entry: dict):
+    if firestore_db is None or not cache_key:
+        return
+    try:
+        payload = dict(entry)
+        payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+        firestore_db.collection("lyrics_cache").document(cache_key).set(payload, merge=True)
+    except Exception as e:
+        print(f"[Lyrics Firestore Write Error]: {e}")
+
+
+def _store_lyrics_cache(cache_key: str, title: str, artist: str, lyrics: str, url: str = ""):
+    if not cache_key or not lyrics:
+        return
+    entry = {"title": title, "artist": artist, "lyrics": lyrics, "url": url}
+    with cache_lock:
+        if len(lyrics_text_cache) >= 200:
+            lyrics_text_cache.pop(next(iter(lyrics_text_cache)), None)
+        lyrics_text_cache[cache_key] = entry
+    if firestore_db is not None:
+        asyncio.create_task(asyncio.to_thread(_save_lyrics_cache_firestore_sync, cache_key, entry))
+
+
+async def _get_cached_lyrics(cache_key: str) -> dict | None:
+    if not cache_key:
+        return None
+    with cache_lock:
+        cached = lyrics_text_cache.get(cache_key)
+    if cached and cached.get("lyrics"):
+        return cached
+    if firestore_db is not None:
+        fs_cached = await asyncio.to_thread(_fetch_lyrics_cache_firestore_sync, cache_key)
+        if fs_cached and fs_cached.get("lyrics"):
+            with cache_lock:
+                if len(lyrics_text_cache) >= 200:
+                    lyrics_text_cache.pop(next(iter(lyrics_text_cache)), None)
+                lyrics_text_cache[cache_key] = fs_cached
+            return fs_cached
+    return None
+
+
 async def send_formatted_lyrics(
     chat_id: int,
     status_msg_id: int,
@@ -4432,10 +5148,18 @@ async def send_formatted_lyrics(
     sig = f"\n\n📥 via @{BOT_USERNAME}" if BOT_USERNAME else ""
 
     chunks = _split_lyrics_chunks(header_html, lyrics_text, footer_html=sig)
+    card_id = _store_lyric_card_entry(title or "Lyrics", artist or "", lyrics_text)
 
-    kb_rows = []
+    kb_rows = [
+        [InlineKeyboardButton(text="🎨 Lyric Card ပုံထုတ်မယ်", callback_data=f"lcard|{card_id}")],
+    ]
     if link_id and link_id in user_links:
-        kb_rows.append([InlineKeyboardButton(text="⚡ M4A တန်းဒေါင်းမယ်", callback_data=f"dl|mp3|m4a|{link_id}")])
+        kb_rows.append(
+            [
+                InlineKeyboardButton(text="⚡ M4A ဒေါင်းမယ်", callback_data=f"dl|mp3|m4a|{link_id}"),
+                InlineKeyboardButton(text="❤️ Save", callback_data=f"fav|add|{link_id}"),
+            ]
+        )
         kb_rows.append(
             [
                 InlineKeyboardButton(text="🎧 MP3 320", callback_data=f"dl|mp3|320|{link_id}"),
@@ -4460,15 +5184,6 @@ async def send_formatted_lyrics(
             )
 
 
-def _store_lyrics_cache(cache_key: str, title: str, artist: str, lyrics: str):
-    if not cache_key or not lyrics:
-        return
-    with cache_lock:
-        if len(lyrics_text_cache) >= 200:
-            lyrics_text_cache.pop(next(iter(lyrics_text_cache)), None)
-        lyrics_text_cache[cache_key] = {"title": title, "artist": artist, "lyrics": lyrics}
-
-
 async def handle_get_lyrics_by_url(
     chat_id: int,
     user_id: int,
@@ -4481,8 +5196,7 @@ async def handle_get_lyrics_by_url(
     lyrics_fetch_hits += 1
 
     cache_key = make_cache_key(url, "lyrics", "full")
-    with cache_lock:
-        cached = lyrics_text_cache.get(cache_key)
+    cached = await _get_cached_lyrics(cache_key)
     if cached and cached.get("lyrics"):
         await send_formatted_lyrics(
             chat_id,
@@ -4502,7 +5216,6 @@ async def handle_get_lyrics_by_url(
             lyrics_text = None
             debug_note = ""
 
-            # Step 1: If YouTube, extract metadata + subtitles + description lyrics
             if is_youtube_url(url):
                 yt_info, yt_lyrics, _ = await asyncio.to_thread(_fetch_youtube_info_and_lyrics_sync, url)
                 if isinstance(yt_info, dict):
@@ -4514,7 +5227,6 @@ async def handle_get_lyrics_by_url(
                 if yt_lyrics:
                     lyrics_text = yt_lyrics
 
-            # Step 2: Check LRCLIB using song title
             if not lyrics_text and title:
                 lrc_res = await asyncio.to_thread(_fetch_lrclib_full_lyrics_sync, title, title)
                 if lrc_res and lrc_res.get("lyrics"):
@@ -4524,13 +5236,11 @@ async def handle_get_lyrics_by_url(
                     if lrc_res.get("artist"):
                         artist = lrc_res["artist"]
 
-            # Step 2.5: Check YouTube top/pinned comments for exact posted lyrics
             if not lyrics_text and is_youtube_url(url):
                 cm_lyrics = await asyncio.to_thread(_fetch_youtube_comment_lyrics_sync, url)
                 if cm_lyrics:
                     lyrics_text = cm_lyrics
 
-            # Step 3: Read exact on-screen lyrics from a Lyrics Video (far more accurate than audio!)
             if not lyrics_text and GEMINI_API_KEY and shutil.which("ffmpeg"):
                 lyric_vid_url = url if _is_lyric_video_title(title) else ""
                 if not lyric_vid_url and title:
@@ -4560,7 +5270,6 @@ async def handle_get_lyrics_by_url(
                     if vid_lyrics:
                         lyrics_text = vid_lyrics
 
-            # Step 4: Final Fallback — extract lyrics directly from song audio
             if not lyrics_text and GEMINI_API_KEY and shutil.which("ffmpeg"):
                 await safe_edit_text(
                     "🎧 သီချင်းအသံကနေ စာသားအပြည့်အစုံ ထုတ်ယူနေပါတယ်... (၁၀–၂၀ စက္ကန့်ခန့် စောင့်ပါ)",
@@ -4586,7 +5295,7 @@ async def handle_get_lyrics_by_url(
                 return
 
             final_title = title or "သီချင်းစာသား"
-            _store_lyrics_cache(cache_key, final_title, artist, lyrics_text)
+            _store_lyrics_cache(cache_key, final_title, artist, lyrics_text, url=url)
             record_download_stat(user_id)
             await send_formatted_lyrics(chat_id, status_msg_id, final_title, artist, lyrics_text, link_id=link_id)
 
@@ -4618,8 +5327,7 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
     )
 
     norm_q_key = f"q_{hashlib.sha256(clean_q.lower().encode('utf-8')).hexdigest()[:20]}"
-    with cache_lock:
-        cached = lyrics_text_cache.get(norm_q_key)
+    cached = await _get_cached_lyrics(norm_q_key)
     if cached and cached.get("lyrics"):
         lid = store_user_link(cached["url"], title=cached.get("title")) if cached.get("url") else None
         await send_formatted_lyrics(
@@ -4645,19 +5353,37 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
             top_url = top_yt["url"] if top_yt else ""
             top_lid = store_user_link(top_url, title=top_yt["title"]) if top_yt else None
 
+            if top_url:
+                url_cached = await _get_cached_lyrics(make_cache_key(top_url, "lyrics", "full"))
+                if url_cached and url_cached.get("lyrics"):
+                    _store_lyrics_cache(
+                        norm_q_key,
+                        url_cached.get("title") or clean_q,
+                        url_cached.get("artist") or "",
+                        url_cached["lyrics"],
+                        url=top_url,
+                    )
+                    await send_formatted_lyrics(
+                        chat_id,
+                        status_msg.message_id,
+                        url_cached.get("title") or clean_q,
+                        url_cached.get("artist") or "",
+                        url_cached["lyrics"],
+                        link_id=top_lid,
+                    )
+                    return
+
             title = clean_media_title(top_yt["title"]) if top_yt else clean_q
             artist = ""
             lyrics_text = None
             debug_note = ""
 
-            # Step 1: Fast LRCLIB lookup
             lrc_res = await asyncio.to_thread(_fetch_lrclib_full_lyrics_sync, clean_q, clean_q)
             if lrc_res and lrc_res.get("lyrics"):
                 lyrics_text = lrc_res["lyrics"]
                 title = lrc_res.get("title") or title
                 artist = lrc_res.get("artist") or artist
 
-            # Step 2: Check top 3 YouTube videos in parallel for exact human-typed subtitles / description lyrics
             if not lyrics_text and yt_matches:
                 def _scan_top_yt_lyrics_sync(urls: list[str]):
                     with ThreadPoolExecutor(max_workers=len(urls)) as pool:
@@ -4672,7 +5398,6 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
 
                 cand_urls = [it["url"] for it in yt_matches[:3] if it.get("url")]
                 scanned = await asyncio.to_thread(_scan_top_yt_lyrics_sync, cand_urls)
-                # Populate clean title/artist from #1 video metadata
                 if scanned and isinstance(scanned[0][0], dict):
                     yt_info0 = scanned[0][0]
                     if yt_info0.get("title"):
@@ -4680,7 +5405,6 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
                     ch0 = str(yt_info0.get("uploader") or yt_info0.get("channel") or "").strip()
                     if ch0 and ch0.lower() != "unknown" and not artist:
                         artist = ch0[:60]
-                # Pick first valid subtitle or description lyrics across the top 3 matches (preferring subtitles over description)
                 best_sub = None
                 best_desc = None
                 for _, lyr_cand, src_tag in scanned:
@@ -4693,7 +5417,6 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
                 if best_sub or best_desc:
                     lyrics_text = best_sub or best_desc
 
-            # Step 3: Retry LRCLIB with YouTube's official cleaned title
             if not lyrics_text and title and title.lower() != clean_q.lower():
                 lrc_res2 = await asyncio.to_thread(_fetch_lrclib_full_lyrics_sync, title, title)
                 if lrc_res2 and lrc_res2.get("lyrics"):
@@ -4701,7 +5424,6 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
                     title = lrc_res2.get("title") or title
                     artist = lrc_res2.get("artist") or artist
 
-            # Step 3.5: Check YouTube top/pinned comments on top 2 matches for exact human-posted lyrics
             if not lyrics_text and yt_matches:
                 for cm_cand in yt_matches[:2]:
                     cm_u = cm_cand.get("url") or ""
@@ -4711,7 +5433,6 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
                             lyrics_text = cm_lyrics
                             break
 
-            # Step 4: Read exact human-typed Burmese/English lyrics straight off Lyrics Video (prefer Official & clean titles!)
             if not lyrics_text and yt_matches and GEMINI_API_KEY and shutil.which("ffmpeg"):
                 def _lyric_vid_priority(cand: dict) -> tuple[int, int]:
                     t_low = (cand.get("title") or "").lower()
@@ -4756,7 +5477,6 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
                         finally:
                             cleanup_temp_files(lv_prefix)
 
-            # Step 5: Final Fallback — extract full lyrics directly from the song's audio track
             if not lyrics_text and top_url and GEMINI_API_KEY and shutil.which("ffmpeg"):
                 await safe_edit_text(
                     f"🎧 <b>{html.escape(title[:70])}</b> အသံကနေ စာသားအပြည့်အစုံ ထုတ်ယူနေပါတယ်... (၁၀–၂၀ စက္ကန့်ခန့် စောင့်ပါ)",
@@ -4782,12 +5502,9 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
                 await safe_edit_text(msg, chat_id, status_msg.message_id, parse_mode=ParseMode.HTML)
                 return
 
-            with cache_lock:
-                if len(lyrics_text_cache) >= 200:
-                    lyrics_text_cache.pop(next(iter(lyrics_text_cache)), None)
-                lyrics_text_cache[norm_q_key] = {"title": title, "artist": artist, "lyrics": lyrics_text, "url": top_url}
+            _store_lyrics_cache(norm_q_key, title, artist, lyrics_text, url=top_url)
             if top_url:
-                _store_lyrics_cache(make_cache_key(top_url, "lyrics", "full"), title, artist, lyrics_text)
+                _store_lyrics_cache(make_cache_key(top_url, "lyrics", "full"), title, artist, lyrics_text, url=top_url)
 
             record_download_stat(user_id)
             await send_formatted_lyrics(chat_id, status_msg.message_id, title, artist, lyrics_text, link_id=top_lid)
@@ -4802,6 +5519,279 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
         cleanup_temp_files(prefix)
         free_memory()
 
+
+# ================= YouTube Video Burmese Summary =================
+def _fetch_summary_cache_firestore_sync(cache_key: str) -> dict | None:
+    if firestore_db is None or not cache_key:
+        return None
+    try:
+        doc = firestore_db.collection("summary_cache").document(cache_key).get()
+        if doc.exists:
+            data = doc.to_dict() or {}
+            if data.get("summary"):
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def _save_summary_cache_firestore_sync(cache_key: str, entry: dict):
+    if firestore_db is None or not cache_key:
+        return
+    try:
+        payload = dict(entry)
+        payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+        firestore_db.collection("summary_cache").document(cache_key).set(payload, merge=True)
+    except Exception:
+        pass
+
+
+def _fetch_youtube_transcript_for_summary_sync(url: str) -> dict | None:
+    """Extracts YT metadata + manual OR auto-generated captions for accurate summarization."""
+    yt_proxy, _ = get_youtube_proxy(auto_start=True)
+    cookie_lines, _ = load_cookie_lines()
+    tmp_cookie = os.path.join(DOWNLOAD_DIR, f"summeta_{uuid.uuid4().hex[:6]}.txt")
+    cookie_path = write_temp_cookie_file(tmp_cookie, cookie_lines) if cookie_lines else None
+    js_rt = get_yt_js_runtimes()
+
+    info = None
+    try:
+        attempts = [(yt_proxy, True), (yt_proxy, False), (None, False)] if yt_proxy else [(None, True), (None, False)]
+        for proxy, use_ck in attempts:
+            opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+                "noplaylist": True,
+                "socket_timeout": 12,
+            }
+            if js_rt:
+                opts["js_runtimes"] = js_rt
+            if proxy:
+                opts["proxy"] = proxy
+            else:
+                opts["source_address"] = "0.0.0.0"
+            if use_ck and cookie_path:
+                opts["cookiefile"] = cookie_path
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                    if info:
+                        break
+            except Exception:
+                pass
+    finally:
+        if os.path.exists(tmp_cookie):
+            try:
+                os.remove(tmp_cookie)
+            except Exception:
+                pass
+        free_memory()
+
+    if not isinstance(info, dict):
+        return None
+
+    transcript = ""
+    proxies_req = {"http": yt_proxy, "https": yt_proxy} if yt_proxy else None
+    preferred_langs = ["my", "my-MM", "en", "en-US", "en-GB", "en-orig"]
+
+    for cap_dict in (info.get("subtitles") or {}, info.get("automatic_captions") or {}):
+        if transcript or not isinstance(cap_dict, dict) or not cap_dict:
+            continue
+        ordered_langs = [lg for lg in preferred_langs if lg in cap_dict] + [lg for lg in cap_dict if lg not in preferred_langs]
+        for lg in ordered_langs[:4]:
+            tracks = cap_dict.get(lg) or []
+            picked_tr = None
+            for ext_pref in ("json3", "vtt", "srv1"):
+                for tr in tracks:
+                    if isinstance(tr, dict) and tr.get("ext") == ext_pref and tr.get("url"):
+                        picked_tr = tr
+                        break
+                if picked_tr:
+                    break
+            if not picked_tr:
+                continue
+            try:
+                sr = requests.get(picked_tr["url"], headers=BROWSER_HEADERS, proxies=proxies_req, timeout=12)
+                if sr.status_code == 200 and sr.text:
+                    parsed = _parse_subtitle_payload(sr.text, picked_tr.get("ext", "vtt"))
+                    if parsed and len(parsed) >= 120:
+                        transcript = parsed[:24000]
+                        break
+            except Exception:
+                pass
+
+    return {
+        "title": clean_media_title(info.get("title")) or "YouTube Video",
+        "channel": str(info.get("uploader") or info.get("channel") or "").strip()[:60],
+        "duration": int(float(info.get("duration") or 0)),
+        "description": str(info.get("description") or "")[:3000],
+        "transcript": transcript,
+    }
+
+
+def _summarize_video_content_sync(title: str, channel: str, transcript: str = "", description: str = "", audio_path: str | None = None) -> tuple[str | None, str]:
+    prompt_header = (
+        f"Video Title: {title}\n"
+        f"Channel: {channel}\n\n"
+        "Task: Summarize this video clearly and thoroughly in natural, easy-to-read Burmese (Myanmar Unicode).\n"
+        "Output format rules:\n"
+        "1. Start with a 1-2 sentence overview of what the video is about.\n"
+        "2. Then list 4 to 7 concise key takeaways using bullet symbol '• '.\n"
+        "3. End with 1 short concluding takeaway sentence.\n"
+        "4. Use plain clean text (NO markdown bold ** or # headers, NO English preamble, NO mention of AI/transcript).\n"
+    )
+    if audio_path:
+        with open(audio_path, "rb") as f:
+            a_b64 = base64.b64encode(f.read()).decode("ascii")
+        parsed, dbg = _call_gemini_generate_sync(
+            prompt_header + "\nListen carefully to the audio and produce the Burmese summary.",
+            audio_b64=a_b64,
+            audio_mime_type="audio/mp3",
+            use_search=False,
+            as_json=False,
+            max_tokens=2048,
+            thinking_budget=512,
+            timeout=80,
+        )
+    else:
+        body = f"Transcript:\n{transcript[:22000]}" if transcript else f"Description:\n{description[:3000]}"
+        parsed, dbg = _call_gemini_generate_sync(
+            prompt_header + "\n" + body,
+            use_search=False,
+            as_json=False,
+            max_tokens=2048,
+            thinking_budget=512,
+            timeout=45,
+        )
+
+    if not isinstance(parsed, dict):
+        return None, dbg
+    out = str(parsed.get("text") or parsed.get("raw_text") or "").strip()
+    out = re.sub(r"\*\*(.*?)\*\*", r"\1", out)
+    out = re.sub(r"^#+\s*", "", out, flags=re.MULTILINE).strip()
+    if len(out) < 40:
+        return None, dbg
+    return out[:3400], dbg
+
+
+async def handle_youtube_summary(chat_id: int, user_id: int, status_msg_id: int, url: str, link_id: str | None = None):
+    global yt_summary_hits
+    yt_summary_hits += 1
+
+    if not GEMINI_API_KEY:
+        await safe_edit_text("❌ ဗီဒီယို အနှစ်ချုပ်စနစ် လက်ရှိမဖွင့်ရသေးပါ။", chat_id, status_msg_id)
+        return
+
+    cache_key = make_cache_key(url, "summary", "mm")
+    with cache_lock:
+        cached = summary_text_cache.get(cache_key)
+    if not cached and firestore_db is not None:
+        cached = await asyncio.to_thread(_fetch_summary_cache_firestore_sync, cache_key)
+        if cached:
+            with cache_lock:
+                if len(summary_text_cache) >= 150:
+                    summary_text_cache.pop(next(iter(summary_text_cache)), None)
+                summary_text_cache[cache_key] = cached
+
+    def _build_sum_kb(lid: str | None) -> InlineKeyboardMarkup:
+        rows = []
+        if lid and lid in user_links:
+            rows.append(
+                [
+                    InlineKeyboardButton(text="🎬 Video (MP4)", callback_data=f"menu|video|{lid}"),
+                    InlineKeyboardButton(text="⚡ M4A Audio", callback_data=f"dl|mp3|m4a|{lid}"),
+                ]
+            )
+            rows.append([InlineKeyboardButton(text="❤️ Save", callback_data=f"fav|add|{lid}")])
+        rows.append([InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg")])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    if cached and cached.get("summary"):
+        c_title = cached.get("title") or "YouTube Video"
+        c_ch = cached.get("channel") or ""
+        ch_line = f"\n👤 {html.escape(c_ch)}" if c_ch else ""
+        sig = f"\n\n📥 via @{BOT_USERNAME}" if BOT_USERNAME else ""
+        await safe_edit_text(
+            f"🧠 <b>ဗီဒီယို အနှစ်ချုပ်</b>\n🎬 <b>{html.escape(c_title[:100])}</b>{ch_line}\n\n"
+            f"{html.escape(cached['summary'])}{sig}",
+            chat_id,
+            status_msg_id,
+            reply_markup=_build_sum_kb(link_id),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    prefix = f"sum_{chat_id}_{uuid.uuid4().hex[:6]}_"
+    try:
+        async with extract_semaphore:
+            meta = await asyncio.to_thread(_fetch_youtube_transcript_for_summary_sync, url)
+            if not meta:
+                await safe_edit_text("❌ ဒီ YouTube ဗီဒီယို အချက်အလက်ကို ဖတ်မရပါ (Private ဖြစ်နေနိုင်ပါတယ်)။", chat_id, status_msg_id)
+                return
+
+            title = meta["title"]
+            channel = meta["channel"]
+            dur = meta["duration"]
+            transcript = meta["transcript"]
+            desc = meta["description"]
+            summary_out = None
+            dbg_note = ""
+
+            if transcript:
+                await safe_edit_text(
+                    f"🧠 <b>{html.escape(title[:70])}</b> ကို မြန်မာလို အနှစ်ချုပ်နေပါတယ်...",
+                    chat_id,
+                    status_msg_id,
+                    parse_mode=ParseMode.HTML,
+                )
+                summary_out, dbg_note = await asyncio.to_thread(_summarize_video_content_sync, title, channel, transcript, desc, None)
+            elif dur <= 900 and shutil.which("ffmpeg"):
+                await safe_edit_text(
+                    f"🎧 <b>{html.escape(title[:70])}</b> အသံကို နားထောင်ပြီး မြန်မာလို အနှစ်ချုပ်နေပါတယ်... (၁၀–၂၀ စက္ကန့်ခန့် စောင့်ပါ)",
+                    chat_id,
+                    status_msg_id,
+                    parse_mode=ParseMode.HTML,
+                )
+                mp3_p = await asyncio.to_thread(_download_audio_for_transcription_sync, url, prefix)
+                if mp3_p:
+                    summary_out, dbg_note = await asyncio.to_thread(_summarize_video_content_sync, title, channel, "", desc, mp3_p)
+            elif len(desc.strip()) >= 120:
+                summary_out, dbg_note = await asyncio.to_thread(_summarize_video_content_sync, title, channel, "", desc, None)
+
+            if not summary_out:
+                err_m = "❌ ဒီဗီဒီယိုမှာ စာတန်းထိုး (Captions) မပါတဲ့အပြင် အရှည်လွန်နေလို့ အနှစ်ချုပ်မရပါ။"
+                if user_id in OWNER_IDS and dbg_note:
+                    err_m += f"\n\n🛠 Owner Debug:\n<code>{html.escape(dbg_note[:240])}</code>"
+                await safe_edit_text(err_m, chat_id, status_msg_id, parse_mode=ParseMode.HTML)
+                return
+
+            entry = {"title": title, "channel": channel, "summary": summary_out, "url": url}
+            with cache_lock:
+                if len(summary_text_cache) >= 150:
+                    summary_text_cache.pop(next(iter(summary_text_cache)), None)
+                summary_text_cache[cache_key] = entry
+            if firestore_db is not None:
+                asyncio.create_task(asyncio.to_thread(_save_summary_cache_firestore_sync, cache_key, entry))
+
+            record_download_stat(user_id)
+            ch_line = f"\n👤 {html.escape(channel)}" if channel else ""
+            dur_line = f" [{format_duration_str(dur)}]" if dur else ""
+            sig = f"\n\n📥 via @{BOT_USERNAME}" if BOT_USERNAME else ""
+            await safe_edit_text(
+                f"🧠 <b>ဗီဒီယို အနှစ်ချုပ်</b>\n🎬 <b>{html.escape(title[:100])}</b>{dur_line}{ch_line}\n\n"
+                f"{html.escape(summary_out)}{sig}",
+                chat_id,
+                status_msg_id,
+                reply_markup=_build_sum_kb(link_id),
+                parse_mode=ParseMode.HTML,
+            )
+    except Exception as e:
+        print(f"[YouTube Summary Error]: {e}")
+        await safe_edit_text("❌ ဗီဒီယို အနှစ်ချုပ်ရာတွင် အမှားဖြစ်သွားပါတယ်။ ပြန်စမ်းကြည့်ပါ။", chat_id, status_msg_id)
+    finally:
+        cleanup_temp_files(prefix)
+        free_memory()
 
 # ================= Spotify Link -> YouTube Audio/Video Resolver =================
 def _resolve_spotify_sync(url: str) -> dict | None:
@@ -5151,6 +6141,13 @@ def build_media_tools_menu(media_id: str, kind: str) -> InlineKeyboardMarkup:
         if kind == "video":
             top_row.append(InlineKeyboardButton(text="⭕ Video Note (အဝိုင်း)", callback_data=f"mt|vnote|{media_id}"))
         rows.append(top_row)
+        rows.append(
+            [
+                InlineKeyboardButton(text="🎭 Video Sticker", callback_data=f"mt|vsticker|{media_id}"),
+                InlineKeyboardButton(text="🎞 GIF ပြောင်းမယ်", callback_data=f"mt|gif|{media_id}"),
+                InlineKeyboardButton(text="📦 ချုံ့မယ်", callback_data=f"mt|compress|{media_id}"),
+            ]
+        )
     rows.append([InlineKeyboardButton(text="✂️ အပိုင်းဖြတ်မယ် (Trim / Ringtone)", callback_data=f"mt|trim|{media_id}")])
     rows.append(
         [
@@ -5158,8 +6155,24 @@ def build_media_tools_menu(media_id: str, kind: str) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🔊 Bass Boost", callback_data=f"mt|bass|{media_id}"),
         ]
     )
-    rows.append([InlineKeyboardButton(text="🎧 ဘာသီချင်းလဲ? (သီချင်းရှာမယ်)", callback_data=f"mt|shazam|{media_id}")])
-    rows.append([InlineKeyboardButton(text="📜 စာသားထုတ်မယ် (Lyrics)", callback_data=f"mt|lyrics|{media_id}")])
+    rows.append(
+        [
+            InlineKeyboardButton(text="🎤 Karaoke (Vocal Cut)", callback_data=f"mt|karaoke|{media_id}"),
+            InlineKeyboardButton(text="🎧 8D Audio", callback_data=f"mt|8d|{media_id}"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(text="⚡ Nightcore", callback_data=f"mt|nightcore|{media_id}"),
+            InlineKeyboardButton(text="🏷 Tag / Cover ပြင်မယ်", callback_data=f"mt|tagedit|{media_id}"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(text="🎧 ဘာသီချင်းလဲ?", callback_data=f"mt|shazam|{media_id}"),
+            InlineKeyboardButton(text="📜 စာသားထုတ်မယ်", callback_data=f"mt|lyrics|{media_id}"),
+        ]
+    )
     rows.append([InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -5192,6 +6205,7 @@ async def run_media_tool_job(
     media_id: str,
     action: str,
     trim_range: tuple[float, float] | None = None,
+    tag_info: dict | None = None,
 ):
     global media_tools_hits
     item = user_media_items.get(media_id)
@@ -5371,6 +6385,331 @@ async def run_media_tool_job(
                     caption=f"🔊 {base_title} (Bass Boosted){bot_signature()}",
                 )
                 remember_sent_file_meta(sent_mt, base_title, performer)
+
+            elif action == "karaoke":
+                await safe_edit_text("🎤 အဆိုတော်အသံလျှော့ပြီး Karaoke Backing Track ထုတ်နေပါတယ်...", chat_id, msg_id)
+                out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}karaoke.mp3")
+                out_title = f"{base_title} (Karaoke)"[:64]
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    in_path,
+                    "-vn",
+                    "-af",
+                    "aformat=channel_layouts=stereo,stereotools=mlev=0.02:slev=1.35,dynaudnorm=f=150:g=12",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "192k",
+                    "-metadata",
+                    f"title={out_title}",
+                ]
+                if performer:
+                    cmd += ["-metadata", f"artist={performer}"]
+                cmd += ["-threads", "1", out_path]
+                ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd)
+                if not ok or not os.path.exists(out_path):
+                    raise RuntimeError(err or "Karaoke vocal reduction failed")
+                sent_mt = await bot.send_audio(
+                    chat_id,
+                    audio=FSInputFile(out_path, filename=sanitize_filename(out_title, "mp3", "Karaoke")),
+                    title=out_title,
+                    performer=performer or None,
+                    caption=f"🎤 {base_title} (Karaoke Backing Track){bot_signature()}",
+                )
+                remember_sent_file_meta(sent_mt, base_title, performer)
+
+            elif action == "8d":
+                await safe_edit_text("🎧 8D Surround Audio Effect ထည့်နေပါတယ်... (နားကြပ်နဲ့ နားထောင်ပါ)", chat_id, msg_id)
+                out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}8d.mp3")
+                out_title = f"{base_title} (8D Audio)"[:64]
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    in_path,
+                    "-vn",
+                    "-af",
+                    "aformat=channel_layouts=stereo,apulsator=hz=0.125:amount=0.85,aecho=0.8:0.88:45:0.35",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "192k",
+                    "-metadata",
+                    f"title={out_title}",
+                ]
+                if performer:
+                    cmd += ["-metadata", f"artist={performer}"]
+                cmd += ["-threads", "1", out_path]
+                ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd)
+                if not ok or not os.path.exists(out_path):
+                    raise RuntimeError(err or "8D Audio failed")
+                sent_mt = await bot.send_audio(
+                    chat_id,
+                    audio=FSInputFile(out_path, filename=sanitize_filename(out_title, "mp3", "8DAudio")),
+                    title=out_title,
+                    performer=performer or None,
+                    caption=f"🎧 {base_title} (8D Audio • Use Headphones){bot_signature()}",
+                )
+                remember_sent_file_meta(sent_mt, base_title, performer)
+
+            elif action == "nightcore":
+                await safe_edit_text("⚡ Nightcore (Speed + Pitch) Effect ထည့်နေပါတယ်...", chat_id, msg_id)
+                out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}nightcore.mp3")
+                out_title = f"{base_title} (Nightcore)"[:64]
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    in_path,
+                    "-vn",
+                    "-af",
+                    "asetrate=44100*1.22,aresample=44100,bass=g=3:f=100",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "192k",
+                    "-metadata",
+                    f"title={out_title}",
+                ]
+                if performer:
+                    cmd += ["-metadata", f"artist={performer}"]
+                cmd += ["-threads", "1", out_path]
+                ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd)
+                if not ok or not os.path.exists(out_path):
+                    raise RuntimeError(err or "Nightcore failed")
+                sent_mt = await bot.send_audio(
+                    chat_id,
+                    audio=FSInputFile(out_path, filename=sanitize_filename(out_title, "mp3", "Nightcore")),
+                    title=out_title,
+                    performer=performer or None,
+                    caption=f"⚡ {base_title} (Nightcore){bot_signature()}",
+                )
+                remember_sent_file_meta(sent_mt, base_title, performer)
+
+            elif action == "vsticker":
+                await safe_edit_text("🎭 Telegram Video Sticker (.webm • 512px) ပြောင်းနေပါတယ်...", chat_id, msg_id)
+                out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}sticker.webm")
+                vf_stk = "scale='if(gt(iw,ih),512,-2)':'if(gt(iw,ih),-2,512)',fps=30"
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    in_path,
+                    "-t",
+                    "2.95",
+                    "-an",
+                    "-vf",
+                    vf_stk,
+                    "-c:v",
+                    "libvpx-vp9",
+                    "-b:v",
+                    "420k",
+                    "-pix_fmt",
+                    "yuva420p",
+                    "-deadline",
+                    "realtime",
+                    "-cpu-used",
+                    "4",
+                    "-threads",
+                    "1",
+                    out_path,
+                ]
+                ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd, 120)
+                if ok and os.path.exists(out_path) and os.path.getsize(out_path) > 250 * 1024:
+                    cmd_low = [
+                        "ffmpeg",
+                        "-y",
+                        "-i",
+                        in_path,
+                        "-t",
+                        "2.90",
+                        "-an",
+                        "-vf",
+                        "scale='if(gt(iw,ih),512,-2)':'if(gt(iw,ih),-2,512)',fps=20",
+                        "-c:v",
+                        "libvpx-vp9",
+                        "-b:v",
+                        "200k",
+                        "-pix_fmt",
+                        "yuva420p",
+                        "-deadline",
+                        "realtime",
+                        "-cpu-used",
+                        "4",
+                        "-threads",
+                        "1",
+                        out_path,
+                    ]
+                    ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd_low, 120)
+                if not ok or not os.path.exists(out_path):
+                    raise RuntimeError(err or "Video Sticker conversion failed")
+                try:
+                    await bot.send_sticker(chat_id, sticker=FSInputFile(out_path))
+                except Exception:
+                    await bot.send_document(
+                        chat_id,
+                        document=FSInputFile(out_path, filename=sanitize_filename(base_title, "webm", "Sticker")),
+                        caption=f"🎭 Video Sticker ဖိုင် (.webm — @Stickers မှာ တန်းထည့်သုံးနိုင်ပါတယ်){bot_signature()}",
+                    )
+
+            elif action == "gif":
+                await safe_edit_text("🎞 Looping GIF ပြောင်းနေပါတယ်...", chat_id, msg_id)
+                out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}anim.mp4")
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    in_path,
+                    "-t",
+                    "20",
+                    "-an",
+                    "-vf",
+                    "fps=15,scale='min(480,iw)':-2",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "26",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "+faststart",
+                    "-threads",
+                    "1",
+                    out_path,
+                ]
+                ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd, 120)
+                if not ok or not os.path.exists(out_path):
+                    raise RuntimeError(err or "GIF conversion failed")
+                await bot.send_animation(
+                    chat_id,
+                    animation=FSInputFile(out_path, filename=sanitize_filename(base_title, "mp4", "Animation")),
+                    caption=f"🎞 {base_title} (GIF){bot_signature()}",
+                )
+
+            elif action == "compress":
+                orig_mb = os.path.getsize(in_path) / (1024 * 1024)
+                await safe_edit_text(f"📦 ဗီဒီယိုဖိုင်ဆိုဒ် ({orig_mb:.1f} MB) ကို ချုံ့နေပါတယ်...", chat_id, msg_id)
+                out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}comp.mp4")
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    in_path,
+                    "-vf",
+                    "scale='min(640,iw)':-2",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "30",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "96k",
+                    "-movflags",
+                    "+faststart",
+                    "-threads",
+                    "1",
+                    out_path,
+                ]
+                ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd, 180)
+                if not ok or not os.path.exists(out_path):
+                    raise RuntimeError(err or "Video compression failed")
+                new_mb = os.path.getsize(out_path) / (1024 * 1024)
+                saved_pct = max(0, int((orig_mb - new_mb) * 100 / orig_mb)) if orig_mb > 0 else 0
+                sent_mt = await bot.send_video(
+                    chat_id,
+                    video=FSInputFile(out_path, filename=sanitize_filename(f"{base_title} (Compressed)", "mp4", "Compressed")),
+                    caption=f"📦 {base_title} ({orig_mb:.1f} MB → {new_mb:.1f} MB, -{saved_pct}%){bot_signature()}",
+                    supports_streaming=True,
+                )
+                remember_sent_file_meta(sent_mt, base_title, performer)
+
+            elif action == "tagedit" and isinstance(tag_info, dict):
+                await safe_edit_text("🏷 MP3 Tag / Album Cover ပြင်ဆင်ထည့်သွင်းနေပါတယ်...", chat_id, msg_id)
+                new_t = (tag_info.get("title") or base_title or "Audio").strip()[:64]
+                new_a = (tag_info.get("artist") or performer or "").strip()[:64]
+                cover_fid = tag_info.get("cover_file_id") or ""
+                out_path = os.path.join(DOWNLOAD_DIR, f"{prefix}tagged.mp3")
+                thumb_jpg = None
+
+                if cover_fid:
+                    raw_cov = os.path.join(DOWNLOAD_DIR, f"{prefix}cov_raw.jpg")
+                    sq_cov = os.path.join(DOWNLOAD_DIR, f"{prefix}cov_sq.jpg")
+                    cov_tg = await bot.get_file(cover_fid)
+                    await bot.download_file(cov_tg.file_path, destination=raw_cov)
+                    ok_sq, _ = await asyncio.to_thread(
+                        _run_ffmpeg_sync,
+                        ["ffmpeg", "-y", "-i", raw_cov, "-vf", "crop='min(iw,ih)':'min(iw,ih)',scale=320:320", "-q:v", "4", sq_cov],
+                        20,
+                    )
+                    if ok_sq and os.path.exists(sq_cov):
+                        thumb_jpg = sq_cov
+
+                if thumb_jpg:
+                    cmd = [
+                        "ffmpeg",
+                        "-y",
+                        "-i",
+                        in_path,
+                        "-i",
+                        thumb_jpg,
+                        "-map",
+                        "0:a",
+                        "-map",
+                        "1:v",
+                        "-c:a",
+                        "libmp3lame",
+                        "-b:a",
+                        "192k",
+                        "-c:v",
+                        "mjpeg",
+                        "-id3v2_version",
+                        "3",
+                        "-disposition:v",
+                        "attached_pic",
+                        "-metadata",
+                        f"title={new_t}",
+                    ]
+                else:
+                    cmd = [
+                        "ffmpeg",
+                        "-y",
+                        "-i",
+                        in_path,
+                        "-vn",
+                        "-c:a",
+                        "libmp3lame",
+                        "-b:a",
+                        "192k",
+                        "-id3v2_version",
+                        "3",
+                        "-metadata",
+                        f"title={new_t}",
+                    ]
+                if new_a:
+                    cmd += ["-metadata", f"artist={new_a}"]
+                cmd += ["-threads", "1", out_path]
+                ok, err = await asyncio.to_thread(_run_ffmpeg_sync, cmd, 90)
+                if not ok or not os.path.exists(out_path):
+                    raise RuntimeError(err or "MP3 Tag/Cover edit failed")
+                cap_lbl = f"{new_a} - {new_t}" if new_a else new_t
+                sent_mt = await bot.send_audio(
+                    chat_id,
+                    audio=FSInputFile(out_path, filename=sanitize_filename(cap_lbl, "mp3", "Audio")),
+                    thumbnail=FSInputFile(thumb_jpg) if thumb_jpg else None,
+                    title=new_t,
+                    performer=new_a or None,
+                    caption=f"🏷 {cap_lbl}{bot_signature()}",
+                )
+                remember_sent_file_meta(sent_mt, new_t, new_a)
 
             elif action == "trim" and trim_range:
                 start_s, end_s = trim_range
@@ -5691,6 +7030,8 @@ def build_share_markup() -> InlineKeyboardMarkup | None:
 
 
 def build_main_menu(link_id: str, has_playlist: bool = False) -> InlineKeyboardMarkup:
+    url = user_links.get(link_id, "")
+    is_yt = is_youtube_url(url) if url else False
     rows = [
         [
             InlineKeyboardButton(text="🎬 Video (MP4)", callback_data=f"menu|video|{link_id}"),
@@ -5701,6 +7042,15 @@ def build_main_menu(link_id: str, has_playlist: bool = False) -> InlineKeyboardM
             InlineKeyboardButton(text="📜 သီချင်းစာသား", callback_data=f"dl|lyrics|full|{link_id}"),
         ],
     ]
+    if is_yt:
+        rows.append(
+            [
+                InlineKeyboardButton(text="🧠 မြန်မာလို အနှစ်ချုပ်", callback_data=f"dl|summary|mm|{link_id}"),
+                InlineKeyboardButton(text="❤️ Save", callback_data=f"fav|add|{link_id}"),
+            ]
+        )
+    else:
+        rows.append([InlineKeyboardButton(text="❤️ Playlist ထဲ သိမ်းမယ်", callback_data=f"fav|add|{link_id}")])
     if has_playlist:
         rows.append([InlineKeyboardButton(text="📋 Playlist အားလုံးကြည့်မယ်", callback_data=f"pl_open|{link_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -5878,6 +7228,7 @@ async def try_direct_cdn_send(
                 save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=(size_b or 0) / (1024 * 1024))
                 direct_cdn_hits += 1
                 record_download_stat(user_id)
+                maybe_show_gramads(chat_id, user_id)
                 try:
                     await bot.delete_message(chat_id, msg_id)
                 except Exception:
@@ -5917,6 +7268,7 @@ async def try_direct_cdn_send(
                     save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=(size_b or 0) / (1024 * 1024))
                     direct_cdn_hits += 1
                     record_download_stat(user_id)
+                    maybe_show_gramads(chat_id, user_id)
                     try:
                         await bot.delete_message(chat_id, msg_id)
                     except Exception:
@@ -5957,6 +7309,7 @@ async def try_direct_cdn_send(
             save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=(size_b or 0) / (1024 * 1024))
             direct_cdn_hits += 1
             record_download_stat(user_id)
+            maybe_show_gramads(chat_id, user_id)
             try:
                 await bot.delete_message(chat_id, msg_id)
             except Exception:
@@ -6332,10 +7685,203 @@ async def send_my_id(message: Message):
 async def handle_cancel_cmd(message: Message):
     if not message.from_user:
         return
-    if pending_trim_sessions.pop(message.from_user.id, None):
-        await message.reply("✅ အပိုင်းဖြတ်ခြင်း (Trim) ကို ဖျက်သိမ်းလိုက်ပါပြီ။")
+    c1 = pending_trim_sessions.pop(message.from_user.id, None) is not None
+    c2 = pending_tag_sessions.pop(message.from_user.id, None) is not None
+    if c1 or c2:
+        await message.reply("✅ လက်ရှိ Session (Trim / Tag Editor) ကို ဖျက်သိမ်းလိုက်ပါပြီ။")
     else:
-        await message.reply("ℹ️ လက်ရှိ လုပ်ဆောင်နေတဲ့ Trim Session မရှိပါ။")
+        await message.reply("ℹ️ လက်ရှိ လုပ်ဆောင်နေတဲ့ Session မရှိပါ။")
+
+
+@dp.message(Command("fav", "favorites"))
+async def handle_fav_cmd(message: Message):
+    if not message.from_user:
+        return
+    if is_user_banned(message.from_user.id):
+        return
+    if message.chat.type == "private" and not await is_user_allowed(message.from_user):
+        await send_force_sub_prompt(message.chat.id)
+        return
+    text_out, markup = render_favorites_page(message.from_user.id, 0)
+    await message.reply(text_out, reply_markup=markup, parse_mode=ParseMode.HTML)
+
+
+@dp.message(Command("summary", "sum"))
+async def handle_summary_cmd(message: Message):
+    if not message.from_user:
+        return
+    if is_user_banned(message.from_user.id):
+        if message.chat.type == "private":
+            await message.reply("🚫 သင့်အကောင့်ကို Bot အသုံးပြုခွင့် ပိတ်ထားပါတယ်။")
+        return
+    if message.chat.type == "private" and not await is_user_allowed(message.from_user):
+        await send_force_sub_prompt(message.chat.id)
+        return
+
+    parts = (message.text or "").split(None, 1)
+    url = extract_first_url(parts[1]) if len(parts) > 1 else None
+    if not url and message.reply_to_message:
+        url = extract_first_url(message.reply_to_message.text or message.reply_to_message.caption or "")
+
+    if not url or not is_youtube_url(url):
+        await message.reply(
+            "🧠 <b>YouTube ဗီဒီယို မြန်မာလို အနှစ်ချုပ်နည်း</b>\n\n"
+            "• <code>/summary &lt;YouTube Link&gt;</code> လို့ ပို့နိုင်သလို\n"
+            "• YouTube Link ပို့ပြီး Menu ထဲက <b>🧠 မြန်မာလို အနှစ်ချုပ်</b> ခလုတ်ကို နှိပ်ရုံနဲ့လည်း အနှစ်ချုပ်ပေးပါတယ်!",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    allowed_dl, used_today, lim_val = check_daily_limit(message.from_user.id)
+    if not allowed_dl:
+        await message.reply(f"⚠️ ယနေ့အတွက် အသုံးပြုခွင့် ({used_today}/{lim_val}) ပြည့်သွားပါပြီ။")
+        return
+
+    lid = store_user_link(url)
+    sm = await message.reply("🧠 YouTube ဗီဒီယိုကို ဖတ်ပြီး မြန်မာလို အနှစ်ချုပ်နေပါတယ်...")
+    asyncio.create_task(handle_youtube_summary(message.chat.id, message.from_user.id, sm.message_id, url, link_id=lid))
+
+
+@dp.message(Command("card"))
+async def handle_lyric_card_cmd(message: Message):
+    if not message.from_user:
+        return
+    if is_user_banned(message.from_user.id):
+        return
+    if message.chat.type == "private" and not await is_user_allowed(message.from_user):
+        await send_force_sub_prompt(message.chat.id)
+        return
+
+    raw_src = ""
+    if message.reply_to_message:
+        raw_src = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()
+    else:
+        parts = (message.text or "").split(None, 1)
+        if len(parts) > 1:
+            raw_src = parts[1].strip()
+
+    if len(raw_src) < 25:
+        await message.reply(
+            "🎨 <b>Lyric Card ပုံထုတ်နည်း</b>\n\n"
+            "၁။ <code>/text သီချင်းနာမည်</code> နဲ့ စာသားထုတ်ပြီး အောက်က <b>🎨 Lyric Card ပုံထုတ်မယ်</b> ခလုတ်ကို တန်းနှိပ်ပါ။\n"
+            "၂။ သို့မဟုတ် မည်သည့် သီချင်းစာသား Message ကိုမဆို <b>Reply</b> ပြန်ပြီး <code>/card</code> လို့ ပို့နိုင်ပါတယ်။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    lines = [ln.strip() for ln in raw_src.splitlines()]
+    lines = [ln for ln in lines if "via @" not in ln.lower()]
+    title = "Lyrics"
+    artist = ""
+    body_start = 0
+    if lines and lines[0].startswith("📜"):
+        title = clean_media_title(lines[0].lstrip("📜 ")) or "Lyrics"
+        body_start = 1
+        if len(lines) > 1 and lines[1].startswith("👤"):
+            artist = lines[1].lstrip("👤 ").strip()
+            body_start = 2
+    lyrics_body = "\n".join(lines[body_start:]).strip()
+    if len(lyrics_body) < 15:
+        lyrics_body = raw_src
+    asyncio.create_task(handle_generate_lyric_card(message.chat.id, message.from_user.id, title, artist, lyrics_body))
+
+
+@dp.message(Command("setads"))
+async def handle_setads_cmd(message: Message):
+    global GRAMADS_TOKEN, GRAMADS_ENABLED, GRAMADS_FREQ
+    if not message.from_user or message.from_user.id not in OWNER_IDS:
+        return
+
+    parts = (message.text or "").split(None, 2)
+    sub = parts[1].strip().lower() if len(parts) > 1 else ""
+    arg = parts[2].strip() if len(parts) > 2 else ""
+
+    if not sub:
+        tok_disp = _mask_gemini_key(GRAMADS_TOKEN) if GRAMADS_TOKEN else "❌ မထည့်ရသေးပါ"
+        st_disp = "✅ ON" if (GRAMADS_ENABLED and GRAMADS_TOKEN) else ("⚠️ Token မရှိ" if GRAMADS_ENABLED else "🔕 OFF")
+        await message.reply(
+            f"💰 <b>GramADS Monetization Setting</b>\n\n"
+            f"• Status: <b>{st_disp}</b>\n"
+            f"• Token: <code>{html.escape(tok_disp)}</code>\n"
+            f"• Frequency: <b>{GRAMADS_FREQ} ကြိမ်</b> ဒေါင်းတိုင်း ၁ ခါပြမည် (Owner မပါ)\n"
+            f"• Sent Impressions (Session): <b>{gramads_sent_hits}</b>\n\n"
+            f"<b>အသုံးပြုနည်း:</b>\n"
+            f"• Token ထည့်ရန်: <code>/setads token YOUR_GRAMADS_TOKEN</code>\n"
+            f"• ဖွင့် / ပိတ်ရန်: <code>/setads on</code> | <code>/setads off</code>\n"
+            f"• အကြိမ်ရေချိန်ရန်: <code>/setads freq 3</code>\n"
+            f"• စမ်းပို့ကြည့်ရန်: <code>/setads test</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if sub == "token" and arg:
+        GRAMADS_TOKEN = arg
+        GRAMADS_ENABLED = True
+        saved_env = await asyncio.to_thread(_update_env_file_sync, "GRAMADS_TOKEN", arg)
+        await asyncio.to_thread(_update_env_file_sync, "GRAMADS_ENABLED", "1")
+        if firestore_db is not None:
+            asyncio.create_task(asyncio.to_thread(_save_ads_firestore_sync, GRAMADS_TOKEN, GRAMADS_ENABLED, GRAMADS_FREQ))
+        try:
+            await bot.delete_message(message.chat.id, message.message_id)
+        except Exception:
+            pass
+        await bot.send_message(
+            message.chat.id,
+            f"✅ <b>GramADS Token ချိတ်ဆက်ပြီးပါပြီ!</b>\n"
+            f"• Token: <code>{html.escape(_mask_gemini_key(GRAMADS_TOKEN))}</code>\n"
+            f"• Frequency: <b>{GRAMADS_FREQ} ကြိမ်တိုင်း ၁ ခါ</b> | .env: {'✅ Saved' if saved_env else '⚠️ RAM Only'}\n\n"
+            f"👉 <code>/setads test</code> နဲ့ ကြော်ငြာစမ်းပို့ကြည့်နိုင်ပါတယ်။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if sub in ("on", "enable", "1"):
+        GRAMADS_ENABLED = True
+        await asyncio.to_thread(_update_env_file_sync, "GRAMADS_ENABLED", "1")
+        if firestore_db is not None:
+            asyncio.create_task(asyncio.to_thread(_save_ads_firestore_sync, GRAMADS_TOKEN, GRAMADS_ENABLED, GRAMADS_FREQ))
+        await message.reply("✅ GramADS ကို <b>ဖွင့်လိုက်ပါပြီ!</b>", parse_mode=ParseMode.HTML)
+        return
+
+    if sub in ("off", "disable", "0"):
+        GRAMADS_ENABLED = False
+        await asyncio.to_thread(_update_env_file_sync, "GRAMADS_ENABLED", "0")
+        if firestore_db is not None:
+            asyncio.create_task(asyncio.to_thread(_save_ads_firestore_sync, GRAMADS_TOKEN, GRAMADS_ENABLED, GRAMADS_FREQ))
+        await message.reply("🔕 GramADS ကို <b>ပိတ်လိုက်ပါပြီ!</b>", parse_mode=ParseMode.HTML)
+        return
+
+    if sub == "freq" and arg.isdigit() and int(arg) >= 1:
+        GRAMADS_FREQ = int(arg)
+        await asyncio.to_thread(_update_env_file_sync, "GRAMADS_FREQ", str(GRAMADS_FREQ))
+        if firestore_db is not None:
+            asyncio.create_task(asyncio.to_thread(_save_ads_firestore_sync, GRAMADS_TOKEN, GRAMADS_ENABLED, GRAMADS_FREQ))
+        await message.reply(f"✅ GramADS ကို <b>{GRAMADS_FREQ} ကြိမ်</b> ဒေါင်းတိုင်း ၁ ခါပြအောင် ပြောင်းလိုက်ပါပြီ!", parse_mode=ParseMode.HTML)
+        return
+
+    if sub == "test":
+        if not GRAMADS_TOKEN:
+            await message.reply("⚠️ GramADS Token မထည့်ရသေးပါ။ <code>/setads token YOUR_TOKEN</code> အရင်ပို့ပါ။", parse_mode=ParseMode.HTML)
+            return
+        sm = await message.reply("🧪 GramADS Test Ad ပို့စမ်းနေပါတယ်...")
+        ok, st_code, body = await _send_gramads_post_async(message.chat.id, GRAMADS_TOKEN)
+        if ok:
+            await safe_edit_text(
+                f"✅ <b>GramADS API ချိတ်ဆက်မှု အောင်မြင်ပါတယ်!</b> (HTTP {st_code})\n<code>{html.escape(body[:200] or 'OK')}</code>",
+                message.chat.id,
+                sm.message_id,
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await safe_edit_text(
+                f"❌ <b>GramADS API Test မအောင်မြင်ပါ</b> (HTTP {st_code})\n<code>{html.escape(body[:250])}</code>",
+                message.chat.id,
+                sm.message_id,
+                parse_mode=ParseMode.HTML,
+            )
+        return
+
+    await message.reply("⚠️ <code>/setads</code> လို့ ရိုက်ပြီး အသုံးပြုနည်း ပြန်ကြည့်ပါ။", parse_mode=ParseMode.HTML)
 
 
 @dp.message(Command("invite"))
@@ -7153,6 +8699,7 @@ async def send_stats(message: Message):
         f"• Workers: {active_workers_count}/{MAX_WORKERS} busy | Queue: {q_size}/{MAX_QUEUE_SIZE}\n"
         f"• Cache Hits (1s): {cache_hits} (RAM: {ram_cache_count}) | Direct CDN: {direct_cdn_hits}\n"
         f"• Group Auto-DL: {group_auto_hits} | Inline: {inline_query_hits} | Spotify: {spotify_hits} | Tools: {media_tools_hits} | Lyrics/Photo: {lyrics_search_hits} | Voice: {voice_search_hits} | Artist: {artist_search_hits} | FullLyrics: {lyrics_fetch_hits}\n"
+        f"• Studio+: LyricCard={lyric_card_hits} | Summary={yt_summary_hits} | Fav={favorites_hits} | GramADS={gramads_sent_hits} ({'ON' if (GRAMADS_ENABLED and GRAMADS_TOKEN) else 'OFF'})\n"
         f"• Gemini AI: {get_gemini_status_label()}\n"
         f"• Database: {db_status_msg}\n"
         f"• Users: {total_u} ဦး (Verified: {verified_u} | Blocked: {blocked_u} | Banned: {len(banned_users)})\n"
@@ -7165,7 +8712,7 @@ async def send_stats(message: Message):
         f"• WARP: {warp_status_msg}\n"
         f"• Active YT Proxy: {proxy_status}\n"
         f"• Cookies: {cookie_status}\n"
-        f"• Owner: /addgemini | /listgemini | /delgemini | /aicheck | /setcookies | /update | /ytcheck | /broadcast | /ban | /setlimit"
+        f"• Owner: /setads | /addgemini | /listgemini | /delgemini | /aicheck | /setcookies | /update | /ytcheck | /broadcast | /ban | /setlimit"
     )
 
 
@@ -7601,7 +9148,8 @@ async def send_welcome(message: Message):
         "မင်္ဂလာပါ! 🎬🎵🖼 All-in-One Downloader Bot မှ ကြိုဆိုပါတယ်။\n\n"
         "• <b>Link ပို့ပြီးဒေါင်းရန်:</b> TikTok, YouTube (+ Playlist), Spotify, Facebook, Instagram, Pinterest & X Link တွေကို ပို့လိုက်ပါ။\n"
         "• <b>သီချင်း & စာသားရှာရန်:</b> သီချင်းနာမည်၊ အဆိုတော် (<code>/artist</code>)၊ သီချင်းစာသားအပြည့် (<code>/text</code>)၊ စာသား ၁ ကြောင်း (<code>/lyrics</code>)၊ Lyric ပုံ သို့မဟုတ် <b>🎙 Voice Note</b> ပို့ရုံနဲ့ တန်းရှာဒေါင်းနိုင်ပါတယ်။\n"
-        "• <b>Media Tools:</b> ဗီဒီယို/သီချင်းဖိုင် Forward ပို့လိုက်ရုံနဲ့ <b>MP3 ခွဲထုတ်၊ Video Note (အဝိုင်း)၊ Trim ဖြတ်၊ Slowed+Reverb၊ Bass Boost နဲ့ Shazam</b> သုံးနိုင်ပါတယ်။\n"
+        "• <b>Media Tools:</b> ဗီဒီယို/သီချင်းဖိုင် ပို့လိုက်ရုံနဲ့ <b>MP3 ခွဲထုတ်၊ Karaoke၊ 8D Audio၊ Nightcore၊ Slowed+Reverb၊ Bass Boost၊ Tag/Cover ပြင်၊ Video Sticker၊ GIF၊ ဖိုင်ချုံ့၊ Trim ဖြတ် နဲ့ Shazam</b> အကုန်သုံးနိုင်ပါတယ်။\n"
+        "• <b>Lyric Card, Summary &amp; Playlist:</b> <b>🎨 Lyric Card ပုံထုတ်</b> (<code>/card</code>)၊ <b>YouTube မြန်မာလို အနှစ်ချုပ်</b> (<code>/summary</code>) နဲ့ <b>❤️ ကိုယ်ပိုင် Playlist</b> (<code>/fav</code>) တွေပါ ပါဝင်ပါတယ်။\n"
         f"• <b>Inline & Group:</b> Chat တိုင်းမှာ {inline_hint} ရိုက်ရှာနိုင်ပြီး Group ထဲထည့်ထားရင် Auto ဒေါင်းပေးပါတယ်။\n"
         "• <b>Invite & Rank:</b> <code>/invite</code> နဲ့ သူငယ်ချင်းဖိတ်ပြီး <code>/top</code> မှာ အဆင့်ကြည့်နိုင်ပါတယ်။\n\n"
         "<b>Video (MP4)</b>, <b>Music (M4A/MP3)</b> နဲ့ <b>Photo / Slideshow</b> တွေကို 2GB အထိ Free ဒေါင်းနိုင်ပါတယ်။"
@@ -7623,6 +9171,32 @@ async def handle_photo_upload(message: Message):
     if not await is_user_allowed(message.from_user):
         await send_force_sub_prompt(message.chat.id)
         return
+
+    # Check pending MP3 Tag/Cover Editor session first
+    tag_sess = pending_tag_sessions.get(message.from_user.id)
+    if tag_sess and (time.time() - tag_sess.get("ts", 0) <= 300):
+        pending_tag_sessions.pop(message.from_user.id, None)
+        cap_raw = (message.caption or "").strip()
+        new_t, new_a = "", ""
+        if " - " in cap_raw:
+            p1, p2 = cap_raw.split(" - ", 1)
+            new_t, new_a = p1.strip(), p2.strip()
+        elif cap_raw:
+            new_t = cap_raw
+        sm = await message.reply("🏷 Album Cover & Tag ထည့်သွင်းနေပါတယ်...")
+        asyncio.create_task(
+            run_media_tool_job(
+                message.chat.id,
+                message.from_user.id,
+                sm.message_id,
+                tag_sess["media_id"],
+                "tagedit",
+                tag_info={"title": new_t, "artist": new_a, "cover_file_id": message.photo[-1].file_id},
+            )
+        )
+        return
+    elif tag_sess:
+        pending_tag_sessions.pop(message.from_user.id, None)
 
     # Photo caption ထဲမှာ URL ပါလာရင် Link အဖြစ် ဦးစားပေးမည်
     cap = (message.caption or "").strip()
@@ -7806,6 +9380,32 @@ async def handle_link_or_search(message: Message):
     elif trim_sess:
         pending_trim_sessions.pop(message.from_user.id, None)
 
+    # Check pending MP3 Tag/Cover Editor text input
+    tag_sess = pending_tag_sessions.get(message.from_user.id)
+    if tag_sess and (time.time() - tag_sess.get("ts", 0) <= 300) and not extract_first_url(text):
+        pending_tag_sessions.pop(message.from_user.id, None)
+        new_t, new_a = text.strip(), ""
+        if " - " in text:
+            p1, p2 = text.split(" - ", 1)
+            new_t, new_a = p1.strip(), p2.strip()
+        elif "-" in text and len(text.split("-", 1)[0].strip()) >= 2 and len(text.split("-", 1)[1].strip()) >= 2:
+            p1, p2 = text.split("-", 1)
+            new_t, new_a = p1.strip(), p2.strip()
+        sm = await message.reply("🏷 MP3 Title / Artist ပြင်ဆင်နေပါတယ်...")
+        asyncio.create_task(
+            run_media_tool_job(
+                message.chat.id,
+                message.from_user.id,
+                sm.message_id,
+                tag_sess["media_id"],
+                "tagedit",
+                tag_info={"title": new_t, "artist": new_a, "cover_file_id": ""},
+            )
+        )
+        return
+    elif tag_sess:
+        pending_tag_sessions.pop(message.from_user.id, None)
+
     url = extract_first_url(text)
     if not url:
         artist_intent = extract_artist_intent(text)
@@ -7887,6 +9487,91 @@ async def handle_callbacks(call: CallbackQuery):
 
     parts = data.split("|")
 
+    # 1-Tap 2-Column Lyric Card Callback
+    if parts[0] == "lcard" and len(parts) == 2:
+        if call.message.chat.type == "private" and not await is_user_allowed(call.from_user):
+            await call.answer("❌ Channel ကို အရင် Join ပါ!", show_alert=True)
+            await send_force_sub_prompt(chat_id)
+            return
+        with cache_lock:
+            c_entry = lyric_card_store.get(parts[1])
+        if not c_entry:
+            await call.answer("⚠️ Lyric Card သက်တမ်းကုန်သွားပါပြီ။ စာသားကို Reply ပြန်ပြီး /card ပို့နိုင်ပါတယ်။", show_alert=True)
+            return
+        await call.answer("🎨 Lyric Card ပုံ ဖန်တီးနေပါတယ်...")
+        asyncio.create_task(
+            handle_generate_lyric_card(chat_id, user_id, c_entry["title"], c_entry["artist"], c_entry["lyrics"])
+        )
+        return
+
+    # Personal Playlist / Favorites Callbacks
+    if parts[0] == "fav" and len(parts) >= 3:
+        if call.message.chat.type == "private" and not await is_user_allowed(call.from_user):
+            await call.answer("❌ Channel ကို အရင် Join ပါ!", show_alert=True)
+            await send_force_sub_prompt(chat_id)
+            return
+        sub_fav = parts[1]
+        if sub_fav == "add":
+            lid = parts[2]
+            u = user_links.get(lid)
+            if not u:
+                await call.answer("⚠️ Link သက်တမ်းကုန်သွားပါပြီ။", show_alert=True)
+                return
+            t_lbl = user_link_titles.get(lid) or ""
+            added, total_f = add_user_favorite(user_id, u, t_lbl)
+            if added:
+                await call.answer(f"❤️ Playlist ထဲ သိမ်းပြီးပါပြီ! ({total_f}/30) • /fav မှာ ကြည့်ပါ", show_alert=True)
+            else:
+                await call.answer(f"❤️ ဒီသီချင်းက Playlist ထဲမှာ ရှိပြီးသားပါ! ({total_f}/30)", show_alert=True)
+            return
+
+        if sub_fav == "page":
+            p_num = int(parts[2]) if parts[2].isdigit() else 0
+            text_out, markup = render_favorites_page(user_id, p_num)
+            await call.answer()
+            await safe_edit_text(text_out, chat_id, msg_id, reply_markup=markup, parse_mode=ParseMode.HTML)
+            return
+
+        if sub_fav == "open" and len(parts) >= 3:
+            fav_id = parts[2]
+            back_p = int(parts[3]) if (len(parts) >= 4 and parts[3].isdigit()) else 0
+            with users_lock:
+                fav_item = next((it for it in (user_favorites.get(user_id) or []) if it.get("id") == fav_id), None)
+            if not fav_item:
+                await call.answer("⚠️ ဒီသီချင်းကို Playlist ထဲမှာ မတွေ့တော့ပါ။", show_alert=True)
+                return
+            await call.answer()
+            lid = store_user_link(fav_item["url"], title=fav_item.get("title"))
+            kb_rows = [
+                [InlineKeyboardButton(text="⚡ M4A (အမြန်ဆုံး)", callback_data=f"dl|mp3|m4a|{lid}")],
+                [
+                    InlineKeyboardButton(text="🎧 MP3 320", callback_data=f"dl|mp3|320|{lid}"),
+                    InlineKeyboardButton(text="🎬 Video (MP4)", callback_data=f"menu|video|{lid}"),
+                ],
+                [
+                    InlineKeyboardButton(text="📜 သီချင်းစာသား", callback_data=f"dl|lyrics|full|{lid}"),
+                    InlineKeyboardButton(text="🗑 ဖျက်မယ်", callback_data=f"fav|del|{fav_id}|{back_p}"),
+                ],
+                [InlineKeyboardButton(text="🔙 Playlist သို့ ပြန်သွားမယ်", callback_data=f"fav|page|{back_p}")],
+            ]
+            await safe_edit_text(
+                f"❤️ <b>{html.escape((fav_item.get('title') or 'Saved Track')[:90])}</b>\n\n📥 ဘယ် Format နဲ့ ဒေါင်းချင်ပါသလဲ?",
+                chat_id,
+                msg_id,
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        if sub_fav == "del" and len(parts) >= 3:
+            fav_id = parts[2]
+            back_p = int(parts[3]) if (len(parts) >= 4 and parts[3].isdigit()) else 0
+            remove_user_favorite(user_id, fav_id)
+            await call.answer("🗑 Playlist ထဲက ဖျက်လိုက်ပါပြီ!")
+            text_out, markup = render_favorites_page(user_id, back_p)
+            await safe_edit_text(text_out, chat_id, msg_id, reply_markup=markup, parse_mode=ParseMode.HTML)
+            return
+
     # Open Media Tools Menu for a Voice Note (from Voice Search result button)
     if parts[0] == "mt_menu" and len(parts) == 2:
         if call.message.chat.type == "private" and not await is_user_allowed(call.from_user):
@@ -7920,6 +9605,26 @@ async def handle_callbacks(call: CallbackQuery):
         _, action, media_id = parts
         if media_id not in user_media_items:
             await call.answer("⚠️ ဖိုင်သက်တမ်းကုန်သွားပါပြီ။ ဖိုင်ကို ပြန်ပို့ပေးပါ။", show_alert=True)
+            return
+
+        if action == "tagedit":
+            await call.answer()
+            pending_tag_sessions[user_id] = {
+                "media_id": media_id,
+                "chat_id": chat_id,
+                "ts": time.time(),
+            }
+            cur_t = user_media_items[media_id].get("title") or "Audio"
+            await safe_edit_text(
+                f"🏷 <b>MP3 Cover / Tag Editor</b> — {html.escape(cur_t[:60])}\n\n"
+                f"ပြင်ချင်တဲ့ အချက်အလက်ကို ပို့ပေးပါ—\n"
+                f"• <b>နာမည်ပြင်ရန်:</b> <code>သီချင်းနာမည် - အဆိုတော်</code> (ဥပမာ: <code>အစားထိုး - Bunny Phyoe</code>)\n"
+                f"• <b>Album Cover ပုံထည့်ရန်:</b> <b>ပုံ (Photo)</b> တစ်ပုံပို့ပါ (Caption ထဲမှာ <code>သီချင်းနာမည် - အဆိုတော်</code> တွဲရေးလို့လည်း ရပါတယ်)\n\n"
+                f"မလုပ်တော့ရင် <code>/cancel</code> ရိုက်ပါ။",
+                chat_id,
+                msg_id,
+                parse_mode=ParseMode.HTML,
+            )
             return
 
         if action == "trim":
@@ -8241,6 +9946,19 @@ async def handle_callbacks(call: CallbackQuery):
             asyncio.create_task(download_and_send_photos(chat_id, user_id, msg_id, url))
             return
 
+        if mode == "summary":
+            allowed_dl, used_today, lim_val = check_daily_limit(user_id)
+            if not allowed_dl:
+                await call.answer(
+                    f"⚠️ ယနေ့အတွက် အသုံးပြုခွင့် ({used_today}/{lim_val}) ပြည့်သွားပါပြီ။ မနက်ဖြန်မှ ပြန်သုံးပေးပါ!",
+                    show_alert=True,
+                )
+                return
+            await call.answer("🧠 ဗီဒီယို အနှစ်ချုပ်နေပါတယ်...")
+            await safe_edit_text("🧠 YouTube ဗီဒီယိုကို ဖတ်ပြီး မြန်မာလို အနှစ်ချုပ်နေပါတယ်...", chat_id, msg_id)
+            asyncio.create_task(handle_youtube_summary(chat_id, user_id, msg_id, url, link_id=link_id))
+            return
+
         if mode == "lyrics":
             allowed_dl, used_today, lim_val = check_daily_limit(user_id)
             if not allowed_dl:
@@ -8470,6 +10188,7 @@ async def try_send_direct_photo_urls(chat_id: int, user_id: int, msg_id: int, ur
             )
         direct_cdn_hits += 1
         record_download_stat(user_id)
+        maybe_show_gramads(chat_id, user_id)
         try:
             await bot.delete_message(chat_id, msg_id)
         except Exception:
@@ -8886,6 +10605,85 @@ def _run_ytdlp_download_sync(
     }
 
 
+def _prepare_audio_cover_sync(info: dict | None, url: str, file_prefix: str) -> str | None:
+    """Downloads YouTube/track thumbnail and creates a crisp square 320x320 JPEG for Telegram player & embedded ID3 cover."""
+    if not shutil.which("ffmpeg"):
+        return None
+    thumb_candidates: list[str] = []
+    if isinstance(info, dict) and info.get("thumbnail"):
+        thumb_candidates.append(str(info["thumbnail"]))
+    if is_youtube_url(url):
+        yt_id = extract_youtube_id(url)
+        if yt_id:
+            thumb_candidates.append(f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg")
+            thumb_candidates.append(f"https://i.ytimg.com/vi/{yt_id}/mqdefault.jpg")
+
+    raw_base = os.path.join(DOWNLOAD_DIR, f"{file_prefix}covraw")
+    saved_raw = None
+    for cand in thumb_candidates[:3]:
+        saved_raw = download_image_file_sync(cand, raw_base)
+        if saved_raw:
+            break
+    if not saved_raw or not os.path.exists(saved_raw):
+        return None
+
+    sq_path = os.path.join(DOWNLOAD_DIR, f"{file_prefix}thumb.jpg")
+    ok, _ = _run_ffmpeg_sync(
+        ["ffmpeg", "-y", "-i", saved_raw, "-vf", "crop='min(iw,ih)':'min(iw,ih)',scale=320:320", "-q:v", "4", "-threads", "1", sq_path],
+        timeout=15,
+    )
+    if ok and os.path.exists(sq_path) and 512 < os.path.getsize(sq_path) <= 195 * 1024:
+        return sq_path
+    return None
+
+
+def _embed_cover_into_audio_sync(audio_path: str, thumb_jpg: str, title: str, artist: str) -> str:
+    """Fast stream-copy embeds Album Cover JPEG + Title/Artist into MP3/M4A file without re-encoding audio."""
+    if not thumb_jpg or not os.path.exists(thumb_jpg) or not shutil.which("ffmpeg"):
+        return audio_path
+    ext = os.path.splitext(audio_path)[1].lower()
+    if ext not in (".mp3", ".m4a"):
+        return audio_path
+    out_emb = audio_path + f".cov{ext}"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        audio_path,
+        "-i",
+        thumb_jpg,
+        "-map",
+        "0:a",
+        "-map",
+        "1:v",
+        "-c:a",
+        "copy",
+        "-c:v",
+        "mjpeg",
+        "-disposition:v",
+        "attached_pic",
+    ]
+    if ext == ".mp3":
+        cmd += ["-id3v2_version", "3"]
+    if title:
+        cmd += ["-metadata", f"title={title[:64]}"]
+    if artist and artist.lower() != "unknown":
+        cmd += ["-metadata", f"artist={artist[:64]}"]
+    cmd += ["-threads", "1", out_emb]
+    ok, _ = _run_ffmpeg_sync(cmd, timeout=25)
+    if ok and os.path.exists(out_emb) and os.path.getsize(out_emb) > 1024:
+        try:
+            os.replace(out_emb, audio_path)
+        except Exception:
+            return out_emb
+    elif os.path.exists(out_emb):
+        try:
+            os.remove(out_emb)
+        except Exception:
+            pass
+    return audio_path
+
+
 async def download_worker(worker_id: int):
     global active_workers_count
     print(f"👷 Download Worker #{worker_id} အဆင်သင့်ဖြစ်ပါပြီ")
@@ -8979,6 +10777,15 @@ async def download_worker(worker_id: int):
                 )
                 continue
 
+            audio_thumb_path = None
+            if mode == "mp3":
+                try:
+                    audio_thumb_path = await asyncio.to_thread(_prepare_audio_cover_sync, info, url, file_prefix)
+                    if audio_thumb_path:
+                        file_path = await asyncio.to_thread(_embed_cover_into_audio_sync, file_path, audio_thumb_path, title, uploader)
+                except Exception as ce:
+                    print(f"[Audio Cover Embed Skip]: {ce}")
+
             if file_size_mb > 49.5:
                 if API_ID and API_HASH and HAS_TELETHON:
                     await safe_edit_text(
@@ -8987,7 +10794,7 @@ async def download_worker(worker_id: int):
                         msg_id,
                     )
                     packed_id, media_type = await upload_via_telethon(
-                        chat_id, username, msg_id, file_path, mode, caption, info
+                        chat_id, username, msg_id, file_path, mode, caption, info, thumb_path=audio_thumb_path
                     )
                     if packed_id:
                         save_media_cache(url, mode, quality, packed_id, media_type, title, size_mb=file_size_mb)
@@ -9010,6 +10817,7 @@ async def download_worker(worker_id: int):
                     sent_msg = await bot.send_audio(
                         chat_id,
                         audio=inp,
+                        thumbnail=FSInputFile(audio_thumb_path) if audio_thumb_path else None,
                         duration=int((info or {}).get("duration") or 0) or None,
                         title=title[:64],
                         performer=uploader[:64],
@@ -9027,6 +10835,7 @@ async def download_worker(worker_id: int):
                 save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=file_size_mb, performer=uploader)
 
             record_download_stat(user_id)
+            maybe_show_gramads(chat_id, user_id)
             try:
                 await bot.delete_message(chat_id, msg_id)
             except Exception:
@@ -9110,6 +10919,9 @@ async def setup_bot_commands():
         BotCommand(command="artist", description="အဆိုတော်နာမည်နဲ့ သီချင်းများ ရှာရန်"),
         BotCommand(command="text", description="သီချင်းစာသား အပြည့်အစုံ ရှာရန်"),
         BotCommand(command="lyrics", description="သီချင်းစာသား / Lyric ပုံနဲ့ ရှာရန်"),
+        BotCommand(command="card", description="2-Column Lyric Card ပုံထုတ်ရန်"),
+        BotCommand(command="summary", description="YouTube ဗီဒီယို မြန်မာလို အနှစ်ချုပ်ရန်"),
+        BotCommand(command="fav", description="ကိုယ်ပိုင် Playlist (Favorites) ကြည့်ရန်"),
         BotCommand(command="invite", description="သူငယ်ချင်း ဖိတ်ခေါ်ရန်"),
         BotCommand(command="top", description="အဆင့်ဇယား (Leaderboard) ကြည့်ရန်"),
         BotCommand(command="help", description="အသုံးပြုနည်း ကြည့်ရန်"),
@@ -9130,6 +10942,7 @@ async def setup_bot_commands():
         BotCommand(command="autogroup", description="Group Auto-DL ဖွင့်/ပိတ်ရန်"),
         BotCommand(command="ban", description="User ပိတ်ရန် (Owner)"),
         BotCommand(command="unban", description="User ပြန်ဖွင့်ရန် (Owner)"),
+        BotCommand(command="setads", description="GramADS ကြော်ငြာစနစ် စီမံရန် (Owner)"),
         BotCommand(command="setlimit", description="တစ်နေ့ဒေါင်းလုဒ် Limit သတ်မှတ်ရန်"),
     ]
     try:
