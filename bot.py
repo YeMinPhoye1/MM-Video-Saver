@@ -1983,6 +1983,7 @@ def _extract_json_from_text(raw_text: str) -> dict | None:
 def _call_gemini_generate_sync(
     prompt: str,
     image_b64: str | None = None,
+    images_b64: list[str] | None = None,
     mime_type: str = "image/jpeg",
     audio_b64: str | None = None,
     audio_mime_type: str = "audio/mp3",
@@ -2001,6 +2002,10 @@ def _call_gemini_generate_sync(
     parts: list[dict] = [{"text": prompt}]
     if image_b64:
         parts.append({"inlineData": {"mimeType": mime_type, "data": image_b64}})
+    if images_b64:
+        for b64_item in images_b64:
+            if b64_item:
+                parts.append({"inlineData": {"mimeType": mime_type, "data": b64_item}})
     if audio_b64:
         parts.append({"inlineData": {"mimeType": audio_mime_type, "data": audio_b64}})
 
@@ -3473,6 +3478,240 @@ def _fetch_youtube_info_and_lyrics_sync(url: str) -> tuple[dict | None, str | No
     return info, None, ""
 
 
+def _is_lyric_video_title(title: str) -> bool:
+    low = (title or "").lower()
+    return any(k in low for k in ("lyric", "lyrics", "စာသား", "karaoke", "စာတန်း"))
+
+
+def _fetch_youtube_comment_lyrics_sync(url: str) -> str | None:
+    """Checks top/pinned comments on a YouTube video for human-posted full song lyrics."""
+    yt_proxy, _ = get_youtube_proxy(auto_start=True)
+    js_rt = get_yt_js_runtimes()
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "getcomments": True,
+        "socket_timeout": 10,
+        "extractor_args": {
+            "youtube": {
+                "max_comments": ["8", "8", "0", "0"],
+                "comment_sort": ["top"],
+            }
+        },
+    }
+    if js_rt:
+        opts["js_runtimes"] = js_rt
+    if yt_proxy:
+        opts["proxy"] = yt_proxy
+    else:
+        opts["source_address"] = "0.0.0.0"
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            comments = (info or {}).get("comments") or []
+            for cm in comments[:8]:
+                if not isinstance(cm, dict):
+                    continue
+                body = str(cm.get("text") or "").strip()
+                if len(body) < 160:
+                    continue
+                extracted = _extract_lyrics_from_description(body)
+                if extracted:
+                    return extracted
+    except Exception as e:
+        print(f"[YT Comment Lyrics Skip]: {e}")
+    finally:
+        free_memory()
+    return None
+
+
+def _extract_lyrics_from_video_frames_sync(
+    url: str,
+    file_prefix: str,
+    song_hint: str = "",
+    duration_hint: int = 0,
+) -> tuple[str | None, str]:
+    """Downloads lightweight 360p-480p Lyrics Video, renders 3x4 storyboard contact sheets, and reads exact on-screen lyrics."""
+    if not GEMINI_API_KEY or not shutil.which("ffmpeg"):
+        return None, "No key/ffmpeg"
+
+    outtmpl = os.path.join(DOWNLOAD_DIR, f"{file_prefix}lvid.%(ext)s")
+    is_yt = is_youtube_url(url)
+    yt_proxy = None
+    cookie_lines = []
+    strategies = []
+
+    if is_yt:
+        yt_proxy, _ = get_youtube_proxy(auto_start=True)
+        cookie_lines, _ = load_cookie_lines()
+        if cookie_lines:
+            strategies.append(("tv+ck", True, ["tv"], yt_proxy))
+        strategies.append(("avr", False, ["android_vr"], yt_proxy))
+    else:
+        strategies.append(("direct", False, None, None))
+
+    vid_path = None
+    vid_dur = int(duration_hint or 0)
+    js_rt = get_yt_js_runtimes()
+
+    for _, use_ck, clients, active_proxy in strategies:
+        ck_path = None
+        try:
+            if use_ck and cookie_lines:
+                ck_path = write_temp_cookie_file(os.path.join(DOWNLOAD_DIR, f"{file_prefix}vck.txt"), cookie_lines)
+            opts = {
+                "outtmpl": outtmpl,
+                "format": (
+                    "bestvideo[height<=720][height>=360][ext=mp4]/"
+                    "bestvideo[height<=720][height>=240]/"
+                    "best[height<=720][ext=mp4]/"
+                    "best[height<=720]"
+                ),
+                "noplaylist": True,
+                "quiet": True,
+                "no_warnings": True,
+                "geo_bypass": True,
+                "socket_timeout": 15,
+                "retries": 2,
+                "concurrent_fragment_downloads": 1,
+                "max_filesize": 38 * 1024 * 1024,
+            }
+            if js_rt:
+                opts["js_runtimes"] = js_rt
+            if ck_path:
+                opts["cookiefile"] = ck_path
+            if active_proxy:
+                opts["proxy"] = active_proxy
+            else:
+                opts["source_address"] = "0.0.0.0"
+            if clients:
+                opts["extractor_args"] = {"youtube": {"player_client": clients}}
+
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                if isinstance(info, dict) and info.get("duration"):
+                    vid_dur = int(float(info.get("duration") or 0))
+                dls = (info or {}).get("requested_downloads") or []
+                if dls and dls[0].get("filepath"):
+                    vid_path = dls[0]["filepath"]
+                else:
+                    vid_path = ydl.prepare_filename(info)
+
+            if not vid_path or not os.path.exists(vid_path):
+                for fn in os.listdir(DOWNLOAD_DIR):
+                    if fn.startswith(file_prefix + "lvid") and not fn.endswith(".part"):
+                        vid_path = os.path.join(DOWNLOAD_DIR, fn)
+                        break
+            if vid_path and os.path.exists(vid_path):
+                break
+        except Exception as e:
+            print(f"[Lyric Video DL Skip]: {e}")
+        finally:
+            free_memory()
+
+    if not vid_path or not os.path.exists(vid_path):
+        return None, "Video download skipped"
+
+    eff_dur = min(max(vid_dur or 220, 60), 390)
+    # Sample up to 80 crisp frames (max 10 sheets of 2x4 tiles at 640px width for sharp Burmese diacritics)
+    step_s = max(2.5, eff_dur / 80.0)
+    sheet_pattern = os.path.join(DOWNLOAD_DIR, f"{file_prefix}sheet_%02d.jpg")
+    vf_chain = f"fps=1/{step_s:.2f},scale='if(gt(iw,ih),640,-2)':'if(gt(iw,ih),-2,640)',tile=2x4:color=black"
+
+    ok_ff, err_ff = _run_ffmpeg_sync(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            vid_path,
+            "-t",
+            "390",
+            "-an",
+            "-vf",
+            vf_chain,
+            "-q:v",
+            "3",
+            "-threads",
+            "1",
+            sheet_pattern,
+        ],
+        timeout=85,
+    )
+    if not ok_ff:
+        return None, f"FFmpeg sheet error: {err_ff[:120]}"
+
+    sheet_files = sorted(
+        os.path.join(DOWNLOAD_DIR, fn)
+        for fn in os.listdir(DOWNLOAD_DIR)
+        if fn.startswith(file_prefix + "sheet_") and fn.endswith(".jpg")
+    )[:10]
+
+    if not sheet_files:
+        return None, "No storyboard sheets generated"
+
+    sheets_b64: list[str] = []
+    total_bytes = 0
+    for sf in sheet_files:
+        try:
+            sz = os.path.getsize(sf)
+            if sz < 1024 or total_bytes + sz > 6 * 1024 * 1024:
+                continue
+            with open(sf, "rb") as f:
+                sheets_b64.append(base64.b64encode(f.read()).decode("ascii"))
+            total_bytes += sz
+        except Exception:
+            pass
+
+    if not sheets_b64:
+        return None, "Empty storyboard sheets"
+
+    hint_line = f"Song title: {song_hint[:100]}\n" if song_hint else ""
+    prompt = (
+        f"{hint_line}"
+        f"You are given {len(sheets_b64)} chronological storyboard contact-sheet images from a Lyrics Video.\n"
+        "Each image is a 2-column × 4-row grid of video frames captured sequentially from start to end "
+        "(read Image 1 first, then Image 2, etc.; within each image, read left-to-right across each row, top-to-bottom).\n"
+        "Task: Read the EXACT on-screen song lyrics printed on the video from beginning to end.\n"
+        "Strict rules:\n"
+        "1. Copy the EXACT Burmese and/or English words displayed on screen faithfully in clean Unicode.\n"
+        "2. Merge consecutive duplicate frames: when the same lyric line remains visible across multiple neighboring tiles, write it ONCE — "
+        "but DO keep genuine repeated choruses that appear again later in the song.\n"
+        "3. If a line is fading in/out or partially revealed in one tile, read the full completed line from adjacent tiles.\n"
+        "4. Ignore intro/title cards, singer/composer credits, channel watermarks, @handles, links, and subscribe prompts.\n"
+        "5. Group lyrics neatly into verses and choruses separated by a single blank line.\n"
+        "6. Output ONLY the clean song lyrics — NO intro, NO explanation, NO markdown fences, NO frame numbers.\n"
+        "7. If these video frames do NOT actually show readable song lyrics on screen (e.g., regular music video without lyrics text), "
+        "output ONLY: NO_ONSCREEN_LYRICS"
+    )
+
+    parsed, dbg = _call_gemini_generate_sync(
+        prompt,
+        images_b64=sheets_b64,
+        mime_type="image/jpeg",
+        use_search=False,
+        as_json=False,
+        max_tokens=8192,
+        thinking_budget=512,
+        timeout=85,
+    )
+    if not isinstance(parsed, dict):
+        return None, dbg
+
+    raw_txt = str(parsed.get("text") or parsed.get("raw_text") or "").strip()
+    if not raw_txt or "NO_ONSCREEN_LYRICS" in raw_txt.upper():
+        return None, f"{dbg} (no on-screen lyrics)"
+
+    cleaned = _clean_lyrics_text_output(raw_txt)
+    non_empty = [x for x in cleaned.splitlines() if x.strip()]
+    if len(cleaned) < 80 or len(non_empty) < 5:
+        return None, f"{dbg} (too short)"
+
+    return cleaned, dbg
+
+
 def _download_audio_for_transcription_sync(url: str, file_prefix: str) -> str | None:
     """Downloads lightweight audio and converts to mono 22kHz 56k MP3 (max 7 min) for accurate lyric extraction."""
     if not shutil.which("ffmpeg"):
@@ -3591,7 +3830,7 @@ def _transcribe_lyrics_from_audio_sync(audio_path: str, mime_type: str = "audio/
         "Strict rules:\n"
         "1. NEVER stop early, NEVER summarize, and NEVER omit repeated choruses or ending verses — include the complete song from start to finish.\n"
         "2. Write Burmese lyrics in accurate, natural Myanmar Unicode spelling with clean phrase spacing (for example: 'အရင်လူကို ပိုပြီးချစ်ပါကွယ်'), and keep English/other parts in their original language.\n"
-        "3. Pay close attention to real Myanmar song vocabulary and poetic meaning so words make natural emotional/grammatical sense (avoid phonetic nonsense), and keep repeated chorus lines consistent.\n"
+        "3. Pay close attention to real Myanmar song vocabulary and poetic meaning so words make natural emotional/grammatical sense (avoid phonetic nonsense). NEVER hallucinate or substitute English lines when the singer is singing in Burmese, and keep repeated chorus lines consistent.\n"
         "4. Group lyrics neatly into verses and choruses separated by a single blank line.\n"
         "5. Output ONLY the clean song lyrics — NO intro sentence, NO commentary, NO timestamps, NO chords, NO markdown formatting.\n"
         "6. If the audio is purely instrumental with no vocals/singing, output exactly: NO_VOCALS"
@@ -3752,7 +3991,43 @@ async def handle_get_lyrics_by_url(
                     if lrc_res.get("artist"):
                         artist = lrc_res["artist"]
 
-            # Step 3: Fallback — extract lyrics directly from song audio
+            # Step 2.5: Check YouTube top/pinned comments for exact posted lyrics
+            if not lyrics_text and is_youtube_url(url):
+                cm_lyrics = await asyncio.to_thread(_fetch_youtube_comment_lyrics_sync, url)
+                if cm_lyrics:
+                    lyrics_text = cm_lyrics
+
+            # Step 3: Read exact on-screen lyrics from a Lyrics Video (far more accurate than audio!)
+            if not lyrics_text and GEMINI_API_KEY and shutil.which("ffmpeg"):
+                lyric_vid_url = url if _is_lyric_video_title(title) else ""
+                if not lyric_vid_url and title:
+                    lv_cands = await asyncio.to_thread(
+                        _search_music_candidates_sync,
+                        [f"{title} official lyrics video", f"{title} lyrics video"],
+                        title,
+                        3,
+                    )
+                    for cand in lv_cands:
+                        if _is_lyric_video_title(cand.get("title") or ""):
+                            lyric_vid_url = cand["url"]
+                            break
+
+                if lyric_vid_url:
+                    await safe_edit_text(
+                        "📜 Lyric Video ထဲက မူရင်းသီချင်းစာသားကို ဖတ်ယူနေပါတယ်... (၁၀–၂၀ စက္ကန့်ခန့် စောင့်ပါ)",
+                        chat_id,
+                        status_msg_id,
+                    )
+                    vid_lyrics, debug_note = await asyncio.to_thread(
+                        _extract_lyrics_from_video_frames_sync,
+                        lyric_vid_url,
+                        prefix,
+                        title,
+                    )
+                    if vid_lyrics:
+                        lyrics_text = vid_lyrics
+
+            # Step 4: Final Fallback — extract lyrics directly from song audio
             if not lyrics_text and GEMINI_API_KEY and shutil.which("ffmpeg"):
                 await safe_edit_text(
                     "🎧 သီချင်းအသံကနေ စာသားအပြည့်အစုံ ထုတ်ယူနေပါတယ်... (၁၀–၂၀ စက္ကန့်ခန့် စောင့်ပါ)",
@@ -3893,7 +4168,38 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
                     title = lrc_res2.get("title") or title
                     artist = lrc_res2.get("artist") or artist
 
-            # Step 4: Fallback — extract full lyrics directly from the song's audio track
+            # Step 3.5: Check YouTube top/pinned comments on #1 match for exact human-posted lyrics
+            if not lyrics_text and top_url and is_youtube_url(top_url):
+                cm_lyrics = await asyncio.to_thread(_fetch_youtube_comment_lyrics_sync, top_url)
+                if cm_lyrics:
+                    lyrics_text = cm_lyrics
+
+            # Step 4: Read exact human-typed Burmese/English lyrics straight off the Lyrics Video screen!
+            if not lyrics_text and yt_matches and GEMINI_API_KEY and shutil.which("ffmpeg"):
+                lyric_vid_item = None
+                for cand in yt_matches:
+                    if _is_lyric_video_title(cand.get("title") or ""):
+                        lyric_vid_item = cand
+                        break
+                if lyric_vid_item and lyric_vid_item.get("url"):
+                    await safe_edit_text(
+                        f"📜 <b>{html.escape(title[:70])}</b> Lyric Video ထဲက မူရင်းစာသားကို ဖတ်ယူနေပါတယ်... (၁၀–၂၀ စက္ကန့်ခန့် စောင့်ပါ)",
+                        chat_id,
+                        status_msg.message_id,
+                        parse_mode=ParseMode.HTML,
+                    )
+                    dur_h = _duration_str_to_seconds(lyric_vid_item.get("duration") or "")
+                    vid_lyrics, debug_note = await asyncio.to_thread(
+                        _extract_lyrics_from_video_frames_sync,
+                        lyric_vid_item["url"],
+                        prefix,
+                        title,
+                        dur_h,
+                    )
+                    if vid_lyrics:
+                        lyrics_text = vid_lyrics
+
+            # Step 5: Final Fallback — extract full lyrics directly from the song's audio track
             if not lyrics_text and top_url and GEMINI_API_KEY and shutil.which("ffmpeg"):
                 await safe_edit_text(
                     f"🎧 <b>{html.escape(title[:70])}</b> အသံကနေ စာသားအပြည့်အစုံ ထုတ်ယူနေပါတယ်... (၁၀–၂၀ စက္ကန့်ခန့် စောင့်ပါ)",
