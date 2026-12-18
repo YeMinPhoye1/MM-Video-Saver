@@ -200,6 +200,7 @@ inline_query_hits = 0
 media_tools_hits = 0
 spotify_hits = 0
 lyrics_search_hits = 0
+voice_search_hits = 0
 user_search_queries: dict[str, str] = {}
 gemini_last_ok_model = ""
 gemini_force_warp = False
@@ -1955,9 +1956,11 @@ def _call_gemini_generate_sync(
     prompt: str,
     image_b64: str | None = None,
     mime_type: str = "image/jpeg",
+    audio_b64: str | None = None,
+    audio_mime_type: str = "audio/mp3",
     timeout: int = 20,
 ) -> tuple[dict | None, str]:
-    """Calls Gemini REST API with automatic Cloudflare WARP bypass for Myanmar/restricted regions."""
+    """Calls Gemini REST API (Text / Image / Audio) with automatic Cloudflare WARP bypass for restricted regions."""
     global gemini_last_ok_model, gemini_force_warp
 
     if not GEMINI_API_KEY:
@@ -1966,6 +1969,8 @@ def _call_gemini_generate_sync(
     parts: list[dict] = [{"text": prompt}]
     if image_b64:
         parts.append({"inlineData": {"mimeType": mime_type, "data": image_b64}})
+    if audio_b64:
+        parts.append({"inlineData": {"mimeType": audio_mime_type, "data": audio_b64}})
 
     payload = {
         "contents": [{"role": "user", "parts": parts}],
@@ -2188,24 +2193,91 @@ def _identify_song_from_image_sync(image_path: str) -> dict:
     }
 
 
+def _identify_song_from_audio_sync(audio_path: str, mime_type: str = "audio/mp3") -> dict:
+    with open(audio_path, "rb") as f:
+        audio_b64 = base64.b64encode(f.read()).decode("ascii")
+
+    prompt = (
+        "Listen carefully to this audio clip. It is from a Telegram user searching for a song "
+        "(strong focus on Myanmar/Burmese and international songs). The audio may be:\n"
+        "1) A user speaking a song title, artist name, or request in Burmese or English,\n"
+        "2) A user singing, humming, or reciting song lyrics,\n"
+        "3) A recording, cover, slowed/reverb edit, or background clip of a song.\n"
+        "Identify the exact song title and artist/singer, and transcribe a short key phrase you heard. "
+        "Return ONLY a JSON object with these keys:\n"
+        '{"found": true/false, "input_type": "speech|singing|music", '
+        '"heard_text": "short phrase or lyrics heard in original language", '
+        '"title": "song title in original language", '
+        '"artist": "artist/singer name", '
+        '"search_query": "best concise YouTube search query (artist + song title)"}'
+    )
+    parsed, ai_debug = _call_gemini_generate_sync(
+        prompt,
+        audio_b64=audio_b64,
+        audio_mime_type=mime_type,
+        timeout=28,
+    )
+    if not isinstance(parsed, dict):
+        return {"found": False, "source": "Gemini AI Audio", "ai_debug": ai_debug, "yt_results": []}
+
+    title = str(parsed.get("title") or "").strip()
+    artist = str(parsed.get("artist") or "").strip()
+    heard_text = str(parsed.get("heard_text") or "").strip()
+    search_query = str(parsed.get("search_query") or "").strip()
+
+    if not search_query:
+        if title and artist:
+            search_query = f"{artist} - {title}"
+        elif title:
+            search_query = title
+        elif heard_text:
+            search_query = heard_text[:90]
+
+    yt_results = []
+    if search_query:
+        yt_results = _search_youtube_sync(search_query, max_results=5)
+        if not yt_results and title:
+            yt_results = _search_youtube_sync(title, max_results=5)
+        if not yt_results and heard_text:
+            yt_results = _search_youtube_sync(heard_text[:80], max_results=5)
+
+    return {
+        "found": bool(parsed.get("found") or title or yt_results),
+        "title": title,
+        "artist": artist,
+        "heard_text": heard_text,
+        "search_query": search_query,
+        "source": "Gemini AI Audio",
+        "ai_debug": ai_debug,
+        "yt_results": yt_results,
+    }
+
+
 async def send_song_identification_results(
     chat_id: int,
     user_id: int,
     status_msg_id: int,
     res: dict,
     header_badge: str,
+    extra_buttons: list[list[InlineKeyboardButton]] | None = None,
+    not_found_msg: str | None = None,
 ):
     yt_results = res.get("yt_results") or []
     title = res.get("title") or ""
     artist = res.get("artist") or ""
     excerpt = res.get("lyrics_excerpt") or ""
+    heard_text = res.get("heard_text") or ""
     source = res.get("source") or "Gemini AI"
 
     if not yt_results:
-        msg = "❌ ဒီစာသား / ပုံနဲ့ ကိုက်ညီတဲ့ သီချင်းကို YouTube မှာ ရှာမတွေ့ပါ။ သီချင်းစာသား နည်းနည်းပိုရှင်းအောင် ရိုက်ပို့ကြည့်ပါ။"
+        msg = (
+            not_found_msg
+            or "❌ ဒီစာသား / ပုံနဲ့ ကိုက်ညီတဲ့ သီချင်းကို YouTube မှာ ရှာမတွေ့ပါ။ သီချင်းစာသား နည်းနည်းပိုရှင်းအောင် ရိုက်ပို့ကြည့်ပါ။"
+        )
         if user_id in OWNER_IDS and res.get("ai_debug"):
             msg += f"\n\n🛠 Owner AI Debug:\n<code>{html.escape(str(res['ai_debug'])[:300])}</code>"
-        await safe_edit_text(msg, chat_id, status_msg_id, parse_mode=ParseMode.HTML)
+        nf_markup = InlineKeyboardMarkup(inline_keyboard=extra_buttons) if extra_buttons else None
+        await safe_edit_text(msg, chat_id, status_msg_id, reply_markup=nf_markup, parse_mode=ParseMode.HTML)
         return
 
     lines = [f"{header_badge} <i>({html.escape(source)})</i>\n"]
@@ -2215,6 +2287,8 @@ async def send_song_identification_results(
         lines.append(f"👤 အဆိုတော်: <b>{html.escape(artist[:80])}</b>")
     if excerpt:
         lines.append(f"📝 စာသား: <i>“{html.escape(excerpt[:90])}”</i>")
+    elif heard_text:
+        lines.append(f"🎙 ကြားရတဲ့အသံ: <i>“{html.escape(heard_text[:90])}”</i>")
     lines.append("")
 
     buttons = []
@@ -2240,6 +2314,8 @@ async def send_song_identification_results(
             btn_t = item["title"][:34] + ("…" if len(item["title"]) > 34 else "")
             buttons.append([InlineKeyboardButton(text=f"{idx}. {btn_t}{dur_p}", callback_data=f"pick|{lid}")])
 
+    if extra_buttons:
+        buttons.extend(extra_buttons)
     buttons.append([InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg")])
     lines.append("\n👇 တန်းဒေါင်းနိုင်သလို တခြားရလဒ်တွေကိုလည်း ရွေးနိုင်ပါတယ်:")
 
@@ -2339,6 +2415,135 @@ async def handle_photo_lyrics_search(message: Message, photo_obj):
                 os.remove(tmp_img)
             except Exception:
                 pass
+        free_memory()
+
+
+async def handle_voice_search(message: Message, media_id: str):
+    """Auto Hybrid Voice Search: tries Shazam (for playing songs) -> seamlessly falls back to Gemini 3 Flash Audio (for speech, singing, humming, lyrics)."""
+    global voice_search_hits
+    item = user_media_items.get(media_id)
+    if not item or not message.from_user:
+        return
+
+    chat_id = message.chat.id
+    user_id = message.from_user.id
+    voice_search_hits += 1
+
+    extra_tools_btn = [
+        [InlineKeyboardButton(text="🛠 Media Tools (Trim / Slowed / Bass)", callback_data=f"mt_menu|{media_id}")]
+    ]
+
+    if not HAS_SHAZAMIO and not GEMINI_API_KEY:
+        await message.reply(
+            "🛠 <b>Voice Note</b>\n\n👇 ဒီအသံဖိုင်ကို ဘာပြောင်းချင်ပါသလဲ?",
+            reply_markup=build_media_tools_menu(media_id, "voice"),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    status_msg = await message.reply("🎙 အသံကို နားထောင်ပြီး သီချင်းရှာနေပါတယ်...")
+    prefix = f"vs_{chat_id}_{uuid.uuid4().hex[:6]}_"
+    in_path = os.path.join(DOWNLOAD_DIR, f"{prefix}in.ogg")
+    has_ffmpeg = shutil.which("ffmpeg") is not None
+
+    try:
+        async with extract_semaphore:
+            tg_file = await bot.get_file(item["file_id"])
+            await bot.download_file(tg_file.file_path, destination=in_path)
+
+            dur_hint = int(item.get("duration") or 0)
+            shazam_res = None
+
+            # Step 1: Quick Shazam check (great when user holds mic near playing music)
+            if HAS_SHAZAMIO and has_ffmpeg and dur_hint >= 3:
+                sh_clip = os.path.join(DOWNLOAD_DIR, f"{prefix}sh.mp3")
+                ok_sh, _ = await asyncio.to_thread(
+                    _run_ffmpeg_sync,
+                    ["ffmpeg", "-y", "-i", in_path, "-t", "12", "-vn", "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k", "-threads", "1", sh_clip],
+                    30,
+                )
+                if ok_sh and os.path.exists(sh_clip):
+                    try:
+                        raw_sh = await asyncio.wait_for(_recognize_shazam_clip(sh_clip), timeout=14)
+                        track = (raw_sh or {}).get("track") if isinstance(raw_sh, dict) else None
+                        if track and track.get("title"):
+                            s_title = (track.get("title") or "").strip()
+                            s_artist = (track.get("subtitle") or "").strip()
+                            sq = f"{s_artist} - {s_title}" if s_artist else s_title
+                            yt_m = await asyncio.to_thread(_search_youtube_sync, sq, 5)
+                            if yt_m:
+                                shazam_res = {
+                                    "found": True,
+                                    "title": s_title,
+                                    "artist": s_artist,
+                                    "search_query": sq,
+                                    "source": "Shazam",
+                                    "yt_results": yt_m,
+                                }
+                    except Exception as se:
+                        print(f"[Voice Shazam skip -> AI fallback]: {se}")
+
+            if shazam_res:
+                await send_song_identification_results(
+                    chat_id,
+                    user_id,
+                    status_msg.message_id,
+                    shazam_res,
+                    "🎙 <b>အသံဖြင့် သီချင်းတွေ့ပါပြီ!</b>",
+                    extra_buttons=extra_tools_btn,
+                )
+                return
+
+            # Step 2: Gemini 3 Flash Audio (handles spoken requests, singing, humming, covers, Burmese & English)
+            if GEMINI_API_KEY:
+                await safe_edit_text("🤖 Gemini AI နဲ့ အသံ/သီချင်းစာသား နားထောင်ပြီး ရှာနေပါတယ်...", chat_id, status_msg.message_id)
+                ai_path = in_path
+                ai_mime = "audio/ogg"
+                in_size = os.path.getsize(in_path) if os.path.exists(in_path) else 0
+
+                if has_ffmpeg and (dur_hint > 35 or in_size > 2.5 * 1024 * 1024):
+                    ai_clip = os.path.join(DOWNLOAD_DIR, f"{prefix}ai.mp3")
+                    ok_ai, _ = await asyncio.to_thread(
+                        _run_ffmpeg_sync,
+                        ["ffmpeg", "-y", "-i", in_path, "-t", "30", "-vn", "-ac", "1", "-ar", "22050", "-c:a", "libmp3lame", "-b:a", "64k", "-threads", "1", ai_clip],
+                        30,
+                    )
+                    if ok_ai and os.path.exists(ai_clip):
+                        ai_path = ai_clip
+                        ai_mime = "audio/mp3"
+
+                ai_res = await asyncio.to_thread(_identify_song_from_audio_sync, ai_path, ai_mime)
+                await send_song_identification_results(
+                    chat_id,
+                    user_id,
+                    status_msg.message_id,
+                    ai_res,
+                    "🎙 <b>အသံဖြင့် သီချင်းတွေ့ပါပြီ!</b>",
+                    extra_buttons=extra_tools_btn,
+                    not_found_msg="❌ ဒီအသံထဲက သီချင်းကို ရှာမတွေ့ပါ။ သီချင်းနာမည် (သို့) စာသား ၁–၂ ကြောင်း ရှင်းရှင်းလင်းလင်း ထပ်ပြော/ဆိုပြကြည့်ပါ။",
+                )
+                return
+
+            await safe_edit_text(
+                "❌ ဒီအသံထဲက သီချင်းကို ရှာမတွေ့ပါ။ သီချင်းနာမည် ရိုက်ပို့ပြီး ရှာနိုင်ပါတယ်။",
+                chat_id,
+                status_msg.message_id,
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=extra_tools_btn),
+            )
+    except Exception as e:
+        print(f"[Voice Search Error]: {e}")
+        err_msg = "❌ အသံဖတ်ရာတွင် အမှားဖြစ်သွားပါတယ်။ ပြန်စမ်းကြည့်ပါ။"
+        if user_id in OWNER_IDS:
+            err_msg += f"\n\n🛠 Owner Debug:\n<code>{html.escape(str(e)[:250])}</code>"
+        await safe_edit_text(
+            err_msg,
+            chat_id,
+            status_msg.message_id,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=extra_tools_btn),
+            parse_mode=ParseMode.HTML,
+        )
+    finally:
+        cleanup_temp_files(prefix)
         free_memory()
 
 
@@ -2696,7 +2901,7 @@ def build_media_tools_menu(media_id: str, kind: str) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🔊 Bass Boost", callback_data=f"mt|bass|{media_id}"),
         ]
     )
-    rows.append([InlineKeyboardButton(text="🎧 ဘာသီချင်းလဲ? (Shazam)", callback_data=f"mt|shazam|{media_id}")])
+    rows.append([InlineKeyboardButton(text="🎧 ဘာသီချင်းလဲ? (Shazam + AI)", callback_data=f"mt|shazam|{media_id}")])
     rows.append([InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -2740,14 +2945,14 @@ async def run_media_tool_job(
         await safe_edit_text("❌ Server မှာ FFmpeg မရှိလို့ Media Tool သုံးမရပါ။", chat_id, msg_id)
         return
 
-    if action == "shazam" and not HAS_SHAZAMIO:
+    if action == "shazam" and not HAS_SHAZAMIO and not GEMINI_API_KEY:
         hint = (
             "\n\n🛠 Owner Fix:\n<code>/opt/mm-video-saver/venv/bin/pip install shazamio && systemctl restart mmbot</code>"
             if user_id in OWNER_IDS
             else ""
         )
         await safe_edit_text(
-            f"❌ Shazam စနစ်အတွက် <code>shazamio</code> မသွင်းရသေးပါ။{hint}",
+            f"❌ သီချင်းဖော်ထုတ်ရန် <code>shazamio</code> သို့မဟုတ် <code>GEMINI_API_KEY</code> မရှိသေးပါ။{hint}",
             chat_id,
             msg_id,
             parse_mode=ParseMode.HTML,
@@ -2993,57 +3198,89 @@ async def run_media_tool_job(
                     remember_sent_file_meta(sent_mt, base_title, performer)
 
             elif action == "shazam":
-                await safe_edit_text("🎧 သီချင်းအသံကို Shazam နဲ့ စစ်ဆေးဖော်ထုတ်နေပါတယ်...", chat_id, msg_id)
-                clip_path = os.path.join(DOWNLOAD_DIR, f"{prefix}clip.mp3")
                 dur_hint = int(item.get("duration") or 0)
-                ss_offset = "5" if dur_hint >= 20 else "0"
-                ok, err = await asyncio.to_thread(
-                    _run_ffmpeg_sync,
-                    ["ffmpeg", "-y", "-ss", ss_offset, "-i", in_path, "-t", "12", "-vn", "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k", "-threads", "1", clip_path],
-                    40,
-                )
-                if not ok or not os.path.exists(clip_path):
-                    raise RuntimeError(err or "Audio clip extract failed")
+                ss_offset = "5" if dur_hint >= 25 else "0"
+                track = None
 
-                res = await asyncio.wait_for(_recognize_shazam_clip(clip_path), timeout=25)
-                track = (res or {}).get("track") if isinstance(res, dict) else None
-                if not track or not track.get("title"):
-                    await safe_edit_text(
-                        "❌ ဒီအသံထဲက သီချင်းကို Shazam မှာ ရှာမတွေ့ပါ (အသံတိုးလွန်းတာ သို့မဟုတ် စကားပြောသံရောနေတာ ဖြစ်နိုင်ပါတယ်)။",
+                if HAS_SHAZAMIO:
+                    await safe_edit_text("🎧 သီချင်းအသံကို Shazam နဲ့ စစ်ဆေးဖော်ထုတ်နေပါတယ်...", chat_id, msg_id)
+                    clip_path = os.path.join(DOWNLOAD_DIR, f"{prefix}clip.mp3")
+                    ok, err = await asyncio.to_thread(
+                        _run_ffmpeg_sync,
+                        ["ffmpeg", "-y", "-ss", ss_offset, "-i", in_path, "-t", "12", "-vn", "-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k", "-threads", "1", clip_path],
+                        40,
+                    )
+                    if ok and os.path.exists(clip_path):
+                        try:
+                            res_sh = await asyncio.wait_for(_recognize_shazam_clip(clip_path), timeout=20)
+                            t_obj = (res_sh or {}).get("track") if isinstance(res_sh, dict) else None
+                            if t_obj and t_obj.get("title"):
+                                track = t_obj
+                        except Exception as se:
+                            print(f"[Shazam tool fallback]: {se}")
+
+                if track:
+                    s_title = (track.get("title") or "Unknown").strip()
+                    s_artist = (track.get("subtitle") or "Unknown").strip()
+                    s_genre = ((track.get("genres") or {}).get("primary") or "").strip()
+                    search_q = f"{s_artist} - {s_title}"
+
+                    yt_matches = await asyncio.to_thread(_search_youtube_sync, search_q, 2)
+                    kb = None
+                    if yt_matches:
+                        lid = store_user_link(yt_matches[0]["url"], title=search_q)
+                        kb = InlineKeyboardMarkup(
+                            inline_keyboard=[
+                                [InlineKeyboardButton(text="⚡ M4A တန်းဒေါင်းမယ်", callback_data=f"dl|mp3|m4a|{lid}")],
+                                [
+                                    InlineKeyboardButton(text="🎧 MP3 320 kbps", callback_data=f"dl|mp3|320|{lid}"),
+                                    InlineKeyboardButton(text="🎬 Video (MP4)", callback_data=f"menu|video|{lid}"),
+                                ],
+                            ]
+                        )
+
+                    genre_line = f"\n🎼 Genre: {html.escape(s_genre)}" if s_genre else ""
+                    result_txt = (
+                        f"🎧 <b>Shazam သီချင်းတွေ့ပါပြီ!</b>\n\n"
+                        f"🎵 သီချင်း: <b>{html.escape(s_title)}</b>\n"
+                        f"👤 အဆိုတော်: <b>{html.escape(s_artist)}</b>{genre_line}\n\n"
+                        f"👇 အောက်ကခလုတ်နှိပ်ပြီး သီချင်းအပြည့် တန်းဒေါင်းနိုင်ပါတယ်:"
+                    )
+                    media_tools_hits += 1
+                    record_download_stat(user_id)
+                    await safe_edit_text(result_txt, chat_id, msg_id, reply_markup=kb, parse_mode=ParseMode.HTML)
+                    return
+
+                # Shazam မမိရင် (Cover / Slowed / ကိုယ်တိုင်ဆိုပြ / စကားပြောသံ) Gemini 3 Flash Audio နဲ့ Auto ထပ်ရှာမည်
+                if GEMINI_API_KEY:
+                    await safe_edit_text("🤖 Shazam မမိလို့ Gemini AI Audio နဲ့ ထပ်မံစစ်ဆေးနေပါတယ်...", chat_id, msg_id)
+                    ai_clip = os.path.join(DOWNLOAD_DIR, f"{prefix}ai_clip.mp3")
+                    ok_ai, err_ai = await asyncio.to_thread(
+                        _run_ffmpeg_sync,
+                        ["ffmpeg", "-y", "-ss", ss_offset, "-i", in_path, "-t", "25", "-vn", "-ac", "1", "-ar", "22050", "-c:a", "libmp3lame", "-b:a", "64k", "-threads", "1", ai_clip],
+                        40,
+                    )
+                    if not ok_ai or not os.path.exists(ai_clip):
+                        raise RuntimeError(err_ai or "AI audio clip extract failed")
+                    ai_res = await asyncio.to_thread(_identify_song_from_audio_sync, ai_clip, "audio/mp3")
+                    media_tools_hits += 1
+                    if ai_res.get("yt_results"):
+                        record_download_stat(user_id)
+                    await send_song_identification_results(
                         chat_id,
+                        user_id,
                         msg_id,
+                        ai_res,
+                        "🎧 <b>AI အသံဖြင့် သီချင်းတွေ့ပါပြီ!</b>",
+                        not_found_msg="❌ Shazam ရော Gemini AI မှာပါ ဒီအသံထဲက သီချင်းကို ရှာမတွေ့ပါ။",
                     )
                     return
 
-                s_title = (track.get("title") or "Unknown").strip()
-                s_artist = (track.get("subtitle") or "Unknown").strip()
-                s_genre = ((track.get("genres") or {}).get("primary") or "").strip()
-                search_q = f"{s_artist} - {s_title}"
-
-                yt_matches = await asyncio.to_thread(_search_youtube_sync, search_q, 2)
-                kb = None
-                if yt_matches:
-                    lid = store_user_link(yt_matches[0]["url"], title=search_q)
-                    kb = InlineKeyboardMarkup(
-                        inline_keyboard=[
-                            [InlineKeyboardButton(text="⚡ M4A တန်းဒေါင်းမယ်", callback_data=f"dl|mp3|m4a|{lid}")],
-                            [
-                                InlineKeyboardButton(text="🎧 MP3 320 kbps", callback_data=f"dl|mp3|320|{lid}"),
-                                InlineKeyboardButton(text="🎬 Video (MP4)", callback_data=f"menu|video|{lid}"),
-                            ],
-                        ]
-                    )
-
-                genre_line = f"\n🎼 Genre: {html.escape(s_genre)}" if s_genre else ""
-                result_txt = (
-                    f"🎧 <b>Shazam သီချင်းတွေ့ပါပြီ!</b>\n\n"
-                    f"🎵 သီချင်း: <b>{html.escape(s_title)}</b>\n"
-                    f"👤 အဆိုတော်: <b>{html.escape(s_artist)}</b>{genre_line}\n\n"
-                    f"👇 အောက်ကခလုတ်နှိပ်ပြီး သီချင်းအပြည့် တန်းဒေါင်းနိုင်ပါတယ်:"
+                await safe_edit_text(
+                    "❌ ဒီအသံထဲက သီချင်းကို Shazam မှာ ရှာမတွေ့ပါ (အသံတိုးလွန်းတာ သို့မဟုတ် စကားပြောသံရောနေတာ ဖြစ်နိုင်ပါတယ်)။",
+                    chat_id,
+                    msg_id,
                 )
-                media_tools_hits += 1
-                record_download_stat(user_id)
-                await safe_edit_text(result_txt, chat_id, msg_id, reply_markup=kb, parse_mode=ParseMode.HTML)
                 return
 
             media_tools_hits += 1
@@ -4287,7 +4524,7 @@ async def send_stats(message: Message):
         f"• VPS Disk: {disk_line}{uptime_part}\n"
         f"• Workers: {active_workers_count}/{MAX_WORKERS} busy | Queue: {q_size}/{MAX_QUEUE_SIZE}\n"
         f"• Cache Hits (1s): {cache_hits} (RAM: {ram_cache_count}) | Direct CDN: {direct_cdn_hits}\n"
-        f"• Group Auto-DL: {group_auto_hits} | Inline: {inline_query_hits} | Spotify: {spotify_hits} | Tools: {media_tools_hits} | Lyrics/Photo: {lyrics_search_hits}\n"
+        f"• Group Auto-DL: {group_auto_hits} | Inline: {inline_query_hits} | Spotify: {spotify_hits} | Tools: {media_tools_hits} | Lyrics/Photo: {lyrics_search_hits} | Voice: {voice_search_hits}\n"
         f"• Gemini AI: {get_gemini_status_label()}\n"
         f"• Database: {db_status_msg}\n"
         f"• Users: {total_u} ဦး (Verified: {verified_u} | Blocked: {blocked_u} | Banned: {len(banned_users)})\n"
@@ -4735,7 +4972,7 @@ async def send_welcome(message: Message):
     welcome_text = (
         "မင်္ဂလာပါ! 🎬🎵🖼 All-in-One Downloader Bot မှ ကြိုဆိုပါတယ်။\n\n"
         "• <b>Link ပို့ပြီးဒေါင်းရန်:</b> TikTok, YouTube (+ Playlist), Spotify, Facebook, Instagram, Pinterest & X Link တွေကို ပို့လိုက်ပါ။\n"
-        "• <b>သီချင်းနာမည် / စာသား / Lyric ပုံဖြင့်ရှာရန်:</b> သီချင်းနာမည်၊ သီချင်းစာသား (<code>/lyrics</code>) သို့မဟုတ် Lyric Card ပုံပို့ရုံနဲ့ တန်းရှာဒေါင်းနိုင်ပါတယ်။\n"
+        "• <b>AI သီချင်းရှာရန် (စာသား / ပုံ / အသံ):</b> သီချင်းနာမည်၊ စာသား (<code>/lyrics</code>)၊ Lyric ပုံ သို့မဟုတ် <b>🎙 Voice Note</b> (ပြောပြ/ဆိုပြ/ဖွင့်ပြ) ပို့ရုံနဲ့ တန်းရှာဒေါင်းနိုင်ပါတယ်။\n"
         "• <b>Media Tools:</b> ဗီဒီယို/သီချင်းဖိုင် Forward ပို့လိုက်ရုံနဲ့ <b>MP3 ခွဲထုတ်၊ Video Note (အဝိုင်း)၊ Trim ဖြတ်၊ Slowed+Reverb၊ Bass Boost နဲ့ Shazam</b> သုံးနိုင်ပါတယ်။\n"
         f"• <b>Inline & Group:</b> Chat တိုင်းမှာ {inline_hint} ရိုက်ရှာနိုင်ပြီး Group ထဲထည့်ထားရင် Auto ဒေါင်းပေးပါတယ်။\n"
         "• <b>Invite & Rank:</b> <code>/invite</code> နဲ့ သူငယ်ချင်းဖိတ်ပြီး <code>/top</code> မှာ အဆင့်ကြည့်နိုင်ပါတယ်။\n\n"
@@ -4859,6 +5096,11 @@ async def handle_media_upload(message: Message):
         "file_size": fsize,
     }
     notify_if_watched(message.from_user, f"Media ဖိုင်ပို့သည် ({kind}): {title}")
+
+    # Voice Note (🎙) ပို့လာရင် ခလုတ်မနှိပ်ရဘဲ Auto Hybrid Voice Search (Shazam + Gemini AI) တန်းရှာပေးမည်
+    if kind == "voice":
+        await handle_voice_search(message, media_id)
+        return
 
     dur_badge = f" [{format_duration_str(duration)}]" if duration else ""
     await message.reply(
@@ -5010,6 +5252,30 @@ async def handle_callbacks(call: CallbackQuery):
         return
 
     parts = data.split("|")
+
+    # Open Media Tools Menu for a Voice Note (from Voice Search result button)
+    if parts[0] == "mt_menu" and len(parts) == 2:
+        if call.message.chat.type == "private" and not await is_user_allowed(call.from_user):
+            await call.answer("❌ Channel ကို အရင် Join ပါ!", show_alert=True)
+            await send_force_sub_prompt(chat_id)
+            return
+        media_id = parts[1]
+        item = user_media_items.get(media_id)
+        if not item:
+            await call.answer("⚠️ ဖိုင်သက်တမ်းကုန်သွားပါပြီ။ အသံဖိုင်ကို ပြန်ပို့ပေးပါ။", show_alert=True)
+            return
+        await call.answer()
+        dur_v = int(item.get("duration") or 0)
+        dur_b = f" [{format_duration_str(dur_v)}]" if dur_v else ""
+        await safe_edit_text(
+            f"🛠 <b>Media Tools</b> — {html.escape(item.get('title') or 'Voice Note')}{dur_b}\n\n"
+            f"👇 ဒီအသံဖိုင်ကို ဘာပြောင်းချင်ပါသလဲ?",
+            chat_id,
+            msg_id,
+            reply_markup=build_media_tools_menu(media_id, item.get("kind", "voice")),
+            parse_mode=ParseMode.HTML,
+        )
+        return
 
     # Media Tools Callback (MP3 / Video Note / Trim / Slowed+Reverb / Bass Boost / Shazam)
     if parts[0] == "mt" and len(parts) == 3:
