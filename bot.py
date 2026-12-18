@@ -2198,13 +2198,15 @@ def _duration_str_to_seconds(dur_str: str) -> int:
 
 
 def _score_music_youtube_item(item: dict, hint_tokens: list[str]) -> int:
-    title = (item.get("title") or "").lower()
+    raw_title = (item.get("title") or "").lower()
     channel = (item.get("channel") or "").lower()
-    combined = f"{title} {channel}"
+    title_no_tags = re.sub(r"#\S+", " ", raw_title)
+    combined_raw = f"{raw_title} {channel}"
+    combined_clean = f"{title_no_tags} {channel}"
 
     # Hard penalty for obituaries, walking tours, news, etc.
     for junk in NON_MUSIC_JUNK_KEYWORDS:
-        if junk in combined:
+        if junk in combined_raw:
             return -100
 
     dur_s = _duration_str_to_seconds(item.get("duration") or "")
@@ -2216,12 +2218,37 @@ def _score_music_youtube_item(item: dict, hint_tokens: list[str]) -> int:
     elif 0 < dur_s < 30:
         score -= 10
 
-    for kw in MUSIC_POSITIVE_KEYWORDS:
-        if kw in combined:
-            score += 12
+    # Tiered official / lyric signal (prevents keyword-stuffed fan titles from double-counting "lyric"+"lyrics")
+    has_official = bool(re.search(r"\bofficial\b", combined_clean))
+    has_official_lyric = bool(re.search(r"\bofficial\s+lyrics?\b", title_no_tags))
+    has_lyric = any(k in title_no_tags for k in ("lyric", "lyrics", "စာသား"))
 
+    if has_official_lyric:
+        score += 42
+    elif has_official:
+        score += 24
+    if has_lyric:
+        score += 14
+
+    # Cap generic music keywords so spam titles ("lyrics song the new song #music") cannot outscore official uploads
+    generic_kw_score = 0
+    for kw in ("mv", "music", "audio", "song", "cover", "acoustic", "feat", "ft.", "ft ", "သီချင်း", "records", "entertainment", "vevo"):
+        if kw in combined_clean:
+            generic_kw_score += 5
+    score += min(15, generic_kw_score)
+
+    # Penalize hashtag-stuffed fan re-uploads and "new song" clickbait
+    hashtag_cnt = raw_title.count("#")
+    if hashtag_cnt >= 2:
+        score -= min(36, hashtag_cnt * 10)
+    elif hashtag_cnt == 1:
+        score -= 6
+    if "new song" in title_no_tags and not has_official:
+        score -= 8
+
+    # Match hint tokens against non-hashtag title + channel (so #tags cannot game relevance)
     for tok in hint_tokens:
-        if tok and len(tok) >= 2 and tok in combined:
+        if tok and len(tok) >= 2 and tok in combined_clean:
             score += 22
 
     return score
@@ -3226,14 +3253,23 @@ def _clean_lyrics_text_output(raw: str) -> str:
     lines = [ln.rstrip() for ln in txt.splitlines()]
     cleaned_lines: list[str] = []
     blank_streak = 0
-    for ln in lines:
-        if not ln.strip():
+    for raw_ln in lines:
+        ln = raw_ln.strip()
+        if not ln:
             blank_streak += 1
             if blank_streak <= 1 and cleaned_lines:
                 cleaned_lines.append("")
-        else:
-            blank_streak = 0
-            cleaned_lines.append(ln.strip())
+            continue
+        # Drop stray hashtag-only or watermark lines that might leak from fan videos
+        if ln.startswith("#") and len(re.findall(r"#\S+", ln)) >= 1 and len(re.sub(r"#\S+", "", ln).strip()) < 4:
+            continue
+        # Remove decorative karaoke pause ellipses (.. / ... / …) mid-word or at edges
+        ln = re.sub(r"(?:…|\.{2,})", "", ln)
+        ln = re.sub(r"\s{2,}", " ", ln).strip(" \t•·~–—")
+        if not ln:
+            continue
+        blank_streak = 0
+        cleaned_lines.append(ln)
     while cleaned_lines and not cleaned_lines[-1]:
         cleaned_lines.pop()
     return "\n".join(cleaned_lines).strip()
@@ -3528,6 +3564,118 @@ def _fetch_youtube_comment_lyrics_sync(url: str) -> str | None:
     return None
 
 
+_BAD_MY_COMBO_RE = re.compile(
+    r"(?:ါံ|ံါ|့့|််|ုူ|ူု|ိီ|ီိ|ျြ|ြျ|းး|ံ့ံ|ေေ|ြြ|ျျ|ွွ|ှှ)"
+)
+
+
+def _burmese_norm_key(line: str) -> str:
+    if not line:
+        return ""
+    s = re.sub(r"(?:…|\.{2,})", "", line.lower())
+    return re.sub(r"[^0-9a-z\u1000-\u109f]+", "", s)
+
+
+def _burmese_line_quality_score(line: str) -> float:
+    if not line:
+        return -10.0
+    score = 0.0
+    bad_combos = len(_BAD_MY_COMBO_RE.findall(line))
+    score -= bad_combos * 6.0
+    # Penalize stray ellipses or weird isolated combining marks
+    score -= len(re.findall(r"(?:…|\.{2,})", line)) * 2.5
+    if re.match(r"^[\u102b-\u103e]", line.strip()):
+        score -= 4.0
+    # Slight bonus for clean balanced Burmese word spacing
+    spaces = line.count(" ")
+    if 1 <= spaces <= 6:
+        score += 1.0
+    return score
+
+
+def _fuzzy_line_match(a: str, b: str) -> float:
+    na = _burmese_norm_key(a)
+    nb = _burmese_norm_key(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    short_l = min(len(na), len(nb))
+    long_l = max(len(na), len(nb))
+    if short_l / long_l < 0.48:
+        return 0.0
+    import difflib
+    return difflib.SequenceMatcher(None, na, nb).ratio()
+
+
+def _trim_part_overlap_py(part_texts: list[str]) -> list[str]:
+    """Deterministically trims fuzzy overlapping tail<->head windows across consecutive OCR batches while keeping cleaner OCR variants."""
+    if len(part_texts) <= 1:
+        return part_texts
+
+    merged_blocks: list[list[str]] = [part_texts[0].splitlines()]
+
+    for nxt_txt in part_texts[1:]:
+        prev_lines_raw = merged_blocks[-1]
+        prev_ne_idx = [idx for idx, ln in enumerate(prev_lines_raw) if ln.strip()]
+        prev_ne = [prev_lines_raw[idx].strip() for idx in prev_ne_idx]
+
+        nxt_lines_raw = nxt_txt.splitlines()
+        nxt_ne_idx = [idx for idx, ln in enumerate(nxt_lines_raw) if ln.strip()]
+        nxt_ne = [nxt_lines_raw[idx].strip() for idx in nxt_ne_idx]
+
+        if not prev_ne or not nxt_ne:
+            merged_blocks.append(nxt_lines_raw)
+            continue
+
+        # Search largest overlap k (up to 10 lines) between tail of prev_ne and head of nxt_ne.
+        # Allow a 0-line or 1-line shift at the very tail of prev (in case of 1 stray partial fade line)
+        best_match = None  # (k, shift_prev, avg_ratio)
+        max_k = min(10, len(prev_ne), len(nxt_ne))
+        for k in range(max_k, 0, -1):
+            for shift_prev in (0, 1):
+                if k + shift_prev > len(prev_ne):
+                    continue
+                tail_slice = prev_ne[len(prev_ne) - k - shift_prev : len(prev_ne) - shift_prev]
+                head_slice = nxt_ne[:k]
+                ratios = [_fuzzy_line_match(a, b) for a, b in zip(tail_slice, head_slice)]
+                avg_r = sum(ratios) / k
+                min_r = min(ratios)
+                if k == 1:
+                    matched = avg_r >= 0.80
+                elif k == 2:
+                    matched = avg_r >= 0.72 and min_r >= 0.56
+                else:
+                    matched = avg_r >= 0.68 and min_r >= 0.48
+                if matched:
+                    best_match = (k, shift_prev, avg_r)
+                    break
+            if best_match:
+                break
+
+        if best_match:
+            k, shift_prev, _ = best_match
+            # Upgrade an overlapping line in prev ONLY when nxt is clearly cleaner (avoids length bias on ties)
+            for offset in range(k):
+                prev_raw_pos = prev_ne_idx[len(prev_ne) - k - shift_prev + offset]
+                nxt_line = nxt_ne[offset]
+                if (_burmese_line_quality_score(nxt_line) - _burmese_line_quality_score(prev_lines_raw[prev_raw_pos])) >= 1.5:
+                    prev_lines_raw[prev_raw_pos] = nxt_line
+            if shift_prev == 1:
+                stray_pos = prev_ne_idx[-1]
+                prev_lines_raw[stray_pos] = ""
+            cut_raw_after = nxt_ne_idx[k - 1] + 1
+            nxt_trimmed = nxt_lines_raw[cut_raw_after:]
+            while nxt_trimmed and not nxt_trimmed[0].strip():
+                nxt_trimmed.pop(0)
+            if nxt_trimmed:
+                merged_blocks.append(nxt_trimmed)
+        else:
+            merged_blocks.append(nxt_lines_raw)
+
+    return ["\n".join(blk).strip() for blk in merged_blocks if any(ln.strip() for ln in blk)]
+
+
 def _ocr_lyric_frame_batch_sync(
     batch_idx: int,
     total_batches: int,
@@ -3540,12 +3688,12 @@ def _ocr_lyric_frame_batch_sync(
         f"You are given {len(frames_b64)} sequential full-resolution frames from Part {batch_idx + 1} of {total_batches} of a Lyrics Video.\n"
         "Task: Transcribe EVERY SINGLE lyric line printed on screen in these frames, in exact chronological order from frame 1 to the last frame.\n"
         "Strict OCR rules:\n"
-        "1. Read EVERY Myanmar (Burmese) and/or English character printed on screen with extreme precision — look very closely at stylized/curved Burmese fonts, vowels, stacked consonants, and tone marks (e.g., ိ/ီ, ု/ူ, ဲ, ံ, ့, း, ွ, ြ, ျ, န vs ဆ, ပ vs မ).\n"
+        "1. Read EVERY Myanmar (Burmese) and/or English character printed on screen with extreme precision — look very closely at stylized/curved Burmese fonts, vowels, stacked consonants, and tone marks (e.g., ိ/ီ, ု/ူ, ဲ, ံ, ့, း, ွ, ြ, ျ, န vs ဆ, ပ vs မ, နု vs နဲ့, ကြိတ် vs ကြိုတ်).\n"
         "2. Put ONE clean musical phrase per line (do NOT merge two separate clauses/lines onto a single long line even if they appear on the same slide).\n"
         "3. Copy the exact words shown on screen — do NOT skip any line, do NOT paraphrase, and do NOT invent lines not shown on screen.\n"
         "4. When the exact same lyric line stays visible across consecutive frames, write it ONCE.\n"
         "5. If a line is partially faded in on one frame and complete on the next frame, output the complete line once.\n"
-        "6. Ignore song title cards, singer/composer credits, channel watermarks, @handles, links, subscribe text, and decorative ellipses (...).\n"
+        "6. Ignore song title cards, singer/composer credits, channel watermarks, @handles, hashtags, links, subscribe text, and ALL ellipses (.. / ... / …).\n"
         "7. Output ONLY the raw lyric lines seen in this part (blank line between stanzas if clear) — NO intro, NO commentary, NO markdown, NO frame numbers.\n"
         "8. If NONE of these frames show readable song lyrics (e.g. instrumental intro/outro or normal MV with no text), output ONLY: NO_ONSCREEN_LYRICS"
     )
@@ -3571,27 +3719,31 @@ def _ocr_lyric_frame_batch_sync(
 
 
 def _stitch_lyric_chunks_sync(part_texts: list[str], song_hint: str = "") -> tuple[str | None, str]:
-    """Merges overlapping chronological OCR parts into one complete, clean, line-broken & cross-chorus verified lyrics sheet."""
+    """Deterministically trims fuzzy boundary overlaps across consecutive OCR batches, then stitches + proofreads with cross-chorus consistency."""
     if not part_texts:
         return None, "no parts"
 
+    deduped_parts = _trim_part_overlap_py(part_texts)
+    if not deduped_parts:
+        deduped_parts = part_texts
+
     labeled_parts = "\n\n".join(
-        f"=== PART {i + 1} ===\n{txt}" for i, txt in enumerate(part_texts)
+        f"=== PART {i + 1} ===\n{txt}" for i, txt in enumerate(deduped_parts)
     )
     hint_line = f"Song title: {song_hint[:100]}\n" if song_hint else ""
     prompt = (
         f"{hint_line}"
-        "Below are chronological OCR transcripts of consecutive overlapping segments of a Lyrics Video from start to finish.\n"
+        "Below are chronological OCR transcripts of consecutive segments of a Lyrics Video from start to finish.\n"
         "Task: Merge ALL parts into ONE complete, cleanly formatted, 100% faithful full-song lyrics sheet.\n"
         "Strict rules:\n"
-        "1. KEEP EVERY SINGLE VERSE, PRE-CHORUS, CHORUS, BRIDGE, AND OUTRO LINE from Part 1 through the very last part — NEVER omit, shorten, or summarize ANY section.\n"
-        "2. BOUNDARY DEDUPE ONLY: Remove ONLY the 1–3 duplicate lines where the end of Part N overlaps with the start of Part N+1. DO KEEP every genuine repeated chorus/verse that appears again later in the song.\n"
-        "3. CROSS-CHORUS ALIGNMENT & COMPLETENESS: Compare all repeated occurrences of the Chorus / Pre-Chorus across the song. "
-        "If one chorus occurrence missed a short phrase or clause because of a frame gap/fade while another occurrence has the full line, restore that missing phrase so all repeated choruses are complete and consistent.\n"
-        "4. CLEAN SHORT LINE BREAKS: Format with ONE natural sung phrase per line (split any overly long merged line that combines two separate lyric clauses onto two separate lines, keeping crisp, readable poetic rhythm).\n"
-        "5. GENTLE BURMESE/ENGLISH OCR PROOFREADING: Fix only obvious visual OCR misreads from stylized Burmese fonts where a word is clearly unnatural/nonsensical in Burmese grammar or differs from the cleaner spelling in another chorus (and apply clean Burmese phrase spacing). NEVER rewrite valid lines into different meanings.\n"
-        "6. Strip any stray title/artist credits, channel watermarks, links, or trailing '...'.\n"
-        "7. Group lyrics neatly into stanzas (Verse / Pre-Chorus / Chorus / Bridge / Outro) separated by a single blank line.\n"
+        "1. KEEP EVERY SINGLE VERSE, PRE-CHORUS, CHORUS, BRIDGE, AND OUTRO from Part 1 through the very last part — NEVER omit, shorten, or summarize ANY section.\n"
+        "2. BOUNDARY OVERLAP DEDUPE (EVEN WITH OCR TYPOS): If ANY 1–8 lines or an entire stanza at the end of Part N repeats at the start of Part N+1 — EVEN if 1–3 Burmese characters differ slightly from OCR drift (e.g., 'နင်ဒွိဟ' vs 'နင်ဒို့ဟန်', 'စားတံခဲ' vs 'စားတခါံ', 'ကြိတ်' vs 'ကြိုတ်', 'နုနု' vs 'နဲ့နဲ့') — keep ONLY ONE copy (the cleanest, most natural Burmese spelling). DO keep genuine repeated choruses/outros that occur naturally in the song.\n"
+        "3. CROSS-CHORUS ALIGNMENT & COMPLETENESS: Compare all repeated occurrences of the Pre-Chorus / Chorus across the whole song. "
+        "If one occurrence dropped a short phrase due to a transition frame or has a tiny OCR misread while another occurrence is cleaner/complete, restore the clean consistent line across all occurrences.\n"
+        "4. CLEAN SHORT LINE BREAKS: Format with ONE natural sung phrase per line (split any merged 2-clause long line into two clean lines).\n"
+        "5. GENTLE BURMESE/ENGLISH OCR PROOFREADING: Fix obvious stylized-font OCR glitches and invalid Myanmar Unicode combinations (like 'ါံ'), and keep natural Burmese phrase spacing. NEVER rewrite valid lines into different meanings.\n"
+        "6. Remove any remaining ellipses (.. / ... / …), hashtags, title/artist credits, watermarks, or links.\n"
+        "7. Group lyrics neatly into stanzas separated by a single blank line.\n"
         "8. Output ONLY the complete clean lyrics — NO intro, NO explanation, NO part headers, NO markdown.\n\n"
         f"{labeled_parts}"
     )
@@ -3609,26 +3761,10 @@ def _stitch_lyric_chunks_sync(part_texts: list[str], song_hint: str = "") -> tup
         if len(merged_clean) >= 80:
             return merged_clean, dbg
 
-    if len(part_texts) == 1:
-        return part_texts[0], "single-part-raw"
+    if len(deduped_parts) == 1:
+        return _clean_lyrics_text_output(deduped_parts[0]), "single-part-raw"
 
-    # Safe fallback: simple boundary-line dedupe join in Python
-    joined_lines: list[str] = []
-    for ptxt in part_texts:
-        plines = ptxt.splitlines()
-        if joined_lines and plines:
-            tail = [x.strip() for x in joined_lines[-4:] if x.strip()]
-            skip = 0
-            for k in range(min(3, len(plines))):
-                if plines[k].strip() and plines[k].strip() in tail:
-                    skip = k + 1
-                elif plines[k].strip():
-                    break
-            plines = plines[skip:]
-        if joined_lines and plines:
-            joined_lines.append("")
-        joined_lines.extend(plines)
-    return _clean_lyrics_text_output("\n".join(joined_lines)), "py-stitch"
+    return _clean_lyrics_text_output("\n\n".join(deduped_parts)), "py-stitch"
 
 
 def _extract_lyrics_from_video_frames_sync(
@@ -3637,7 +3773,7 @@ def _extract_lyrics_from_video_frames_sync(
     song_hint: str = "",
     duration_hint: int = 0,
 ) -> tuple[str | None, str]:
-    """Downloads video-only 720p Lyrics Video, extracts crisp untiled native-HD frames (up to 1280px), OCRs in parallel overlapping batches, and stitches cleanly."""
+    """Downloads video-only 720p Lyrics Video, extracts crisp untiled native-HD frames (up to 1280px), OCRs in fewer larger batches (overlap=1) with fuzzy Python overlap dedupe."""
     if not GEMINI_API_KEY or not shutil.which("ffmpeg"):
         return None, "No key/ffmpeg"
 
@@ -3720,8 +3856,8 @@ def _extract_lyrics_from_video_frames_sync(
         return None, "Video download skipped"
 
     eff_dur = min(max(vid_dur or 220, 45), 420)
-    # Extract up to 100 crisp native-HD (<=1280px, NO downscale blur on 720p!) untiled frames (~1 frame every 2.0-4.2s)
-    step_s = max(2.0, eff_dur / 100.0)
+    # Extract up to 84 crisp native-HD (<=1280px) untiled frames (~1 frame every 2.2-5.0s)
+    step_s = max(2.2, eff_dur / 84.0)
     frame_pattern = os.path.join(DOWNLOAD_DIR, f"{file_prefix}fr_%03d.jpg")
     vf_chain = (
         f"fps=1/{step_s:.2f},"
@@ -3755,35 +3891,58 @@ def _extract_lyrics_from_video_frames_sync(
         os.path.join(DOWNLOAD_DIR, fn)
         for fn in os.listdir(DOWNLOAD_DIR)
         if fn.startswith(file_prefix + "fr_") and fn.endswith(".jpg")
-    )[:108]
+    )[:96]
 
     if not frame_files:
         return None, "No frames extracted"
 
     frames_b64: list[str] = []
+    frame_sizes: list[int] = []
     for ff in frame_files:
         try:
             sz = os.path.getsize(ff)
             if 512 < sz <= 450 * 1024:
                 with open(ff, "rb") as f:
                     frames_b64.append(base64.b64encode(f.read()).decode("ascii"))
+                    frame_sizes.append(sz)
         except Exception:
             pass
 
     if len(frames_b64) < 3:
         return None, "Too few valid frames"
 
-    # Split into overlapping batches of 20 untiled HD frames (3-frame overlap prevents missing any transition line!)
-    batch_size = 20
-    overlap = 3
-    stride = batch_size - overlap
+    # Dynamic batching: up to 28 frames & <=3.2MB raw per batch, overlap=1 frame (just ~2.5s, never an entire stanza!)
+    max_batch_frames = 28
+    max_batch_bytes = int(3.2 * 1024 * 1024)
     batches: list[list[str]] = []
+    batch_byte_totals: list[int] = []
     idx_start = 0
     while idx_start < len(frames_b64):
-        batches.append(frames_b64[idx_start : idx_start + batch_size])
-        if idx_start + batch_size >= len(frames_b64):
+        cur_b: list[str] = []
+        cur_bytes = 0
+        j = idx_start
+        while j < len(frames_b64) and len(cur_b) < max_batch_frames:
+            sz = frame_sizes[j]
+            if cur_b and (cur_bytes + sz > max_batch_bytes):
+                break
+            cur_b.append(frames_b64[j])
+            cur_bytes += sz
+            j += 1
+        batches.append(cur_b)
+        batch_byte_totals.append(cur_bytes)
+        if j >= len(frames_b64):
             break
-        idx_start += stride
+        idx_start = max(idx_start + 1, j - 1)  # 1-frame overlap only
+
+    # Merge tiny trailing leftover batch (<=5 frames) into the previous batch if size allows
+    if (
+        len(batches) >= 2
+        and len(batches[-1]) <= 5
+        and (len(batches[-2]) + len(batches[-1]) - 1) <= 34
+        and (batch_byte_totals[-2] + batch_byte_totals[-1]) <= int(4.2 * 1024 * 1024)
+    ):
+        batches[-2].extend(batches[-1][1:])
+        batches.pop()
 
     total_batches = len(batches)
     batch_outputs: list[tuple[str | None, str]] = [(None, "")] * total_batches
@@ -4281,10 +4440,25 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
                             lyrics_text = cm_lyrics
                             break
 
-            # Step 4: Read exact human-typed Burmese/English lyrics straight off Lyrics Video (untiled full frames!)
+            # Step 4: Read exact human-typed Burmese/English lyrics straight off Lyrics Video (prefer Official & clean titles!)
             if not lyrics_text and yt_matches and GEMINI_API_KEY and shutil.which("ffmpeg"):
-                lyric_vid_cands = [c for c in yt_matches if _is_lyric_video_title(c.get("title") or "") and c.get("url")][:2]
+                def _lyric_vid_priority(cand: dict) -> tuple[int, int]:
+                    t_low = (cand.get("title") or "").lower()
+                    t_clean = re.sub(r"#\S+", " ", t_low)
+                    is_off_lyr = 1 if re.search(r"\bofficial\s+lyrics?\b", t_clean) else 0
+                    is_off = 1 if re.search(r"\bofficial\b", t_clean) else 0
+                    tags = t_low.count("#")
+                    return (is_off_lyr * 10 + is_off * 5 - tags * 3, -len(t_low))
+
+                lyric_vid_cands = sorted(
+                    [c for c in yt_matches if _is_lyric_video_title(c.get("title") or "") and c.get("url")],
+                    key=_lyric_vid_priority,
+                    reverse=True,
+                )[:2]
                 if lyric_vid_cands:
+                    lv_title_clean = clean_media_title(lyric_vid_cands[0].get("title"))
+                    if lv_title_clean and ("#" in title and "#" not in lv_title_clean):
+                        title = lv_title_clean
                     await safe_edit_text(
                         f"📜 <b>{html.escape(title[:70])}</b> Lyric Video ထဲက မူရင်းစာသားကို ဖတ်ယူနေပါတယ်... (၁၅–၂၅ စက္ကန့်ခန့် စောင့်ပါ)",
                         chat_id,
@@ -4304,6 +4478,9 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
                             )
                             if vid_lyrics:
                                 lyrics_text = vid_lyrics
+                                matched_t = clean_media_title(lv_item.get("title"))
+                                if matched_t and ("#" in title or "official" in matched_t.lower()):
+                                    title = matched_t
                                 break
                         finally:
                             cleanup_temp_files(lv_prefix)
