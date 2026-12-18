@@ -202,6 +202,8 @@ media_tools_hits = 0
 spotify_hits = 0
 lyrics_search_hits = 0
 voice_search_hits = 0
+artist_search_hits = 0
+user_artist_lists: dict[str, dict] = {}
 user_search_queries: dict[str, str] = {}
 gemini_last_ok_model = ""
 gemini_force_warp = False
@@ -1830,7 +1832,8 @@ async def handle_youtube_search(message: Message, query: str):
         user_search_queries.pop(next(iter(user_search_queries)), None)
     q_key = uuid.uuid4().hex[:8]
     user_search_queries[q_key] = clean_query
-    buttons.append([InlineKeyboardButton(text="📝 သီချင်းစာသားနဲ့ ပြန်ရှာမယ် (AI)", callback_data=f"lyr_q|{q_key}")])
+    buttons.append([InlineKeyboardButton(text="🎤 အဆိုတော်ရဲ့ သီချင်းများ ကြည့်မယ်", callback_data=f"art_q|{q_key}")])
+    buttons.append([InlineKeyboardButton(text="📝 သီချင်းစာသားနဲ့ ပြန်ရှာမယ်", callback_data=f"lyr_q|{q_key}")])
     buttons.append([InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg")])
     lines.append("\n👇 ဒေါင်းချင်တဲ့ သီချင်း / ဗီဒီယိုကို နှိပ်ရွေးပါ:")
 
@@ -2530,7 +2533,7 @@ async def send_song_identification_results(
         await safe_edit_text(msg, chat_id, status_msg_id, reply_markup=nf_markup, parse_mode=ParseMode.HTML)
         return
 
-    lines = [f"{header_badge} <i>({html.escape(source)})</i>\n"]
+    lines = [f"{header_badge}\n"]
     if title:
         lines.append(f"🎵 သီချင်း: <b>{html.escape(title[:90])}</b>")
     if artist:
@@ -2563,6 +2566,14 @@ async def send_song_identification_results(
         if idx > 1:
             btn_t = item["title"][:34] + ("…" if len(item["title"]) > 34 else "")
             buttons.append([InlineKeyboardButton(text=f"{idx}. {btn_t}{dur_p}", callback_data=f"pick|{lid}")])
+
+    if artist and len(artist) >= 2:
+        if len(user_search_queries) >= 300:
+            user_search_queries.pop(next(iter(user_search_queries)), None)
+        aq_key = uuid.uuid4().hex[:8]
+        user_search_queries[aq_key] = artist[:80]
+        btn_artist_lbl = f"🎤 {artist[:22]}{'…' if len(artist) > 22 else ''} ရဲ့ တခြားသီချင်းများ"
+        buttons.append([InlineKeyboardButton(text=btn_artist_lbl, callback_data=f"art_q|{aq_key}")])
 
     if heard_text and len(heard_text) >= 4:
         if len(user_search_queries) >= 300:
@@ -2632,13 +2643,13 @@ async def handle_photo_lyrics_search(message: Message, photo_obj):
             else ""
         )
         await message.reply(
-            f"📷 ပုံထဲက သီချင်းစာသားဖတ်ရှာဖို့ Gemini AI မချိတ်ရသေးပါ။ သီချင်းစာသားကို ရိုက်ပို့ပြီး ရှာနိုင်ပါတယ်။{hint}",
+            f"📷 ပုံထဲက သီချင်းစာသားဖတ်ရှာစနစ် ခဏပိတ်ထားပါတယ်။ သီချင်းစာသားကို ရိုက်ပို့ပြီး ရှာနိုင်ပါတယ်။{hint}",
             parse_mode=ParseMode.HTML,
         )
         return
 
     lyrics_search_hits += 1
-    status_msg = await message.reply("🖼 ပုံထဲက သီချင်းစာသားကို AI နဲ့ ဖတ်ပြီး ရှာနေပါတယ်...")
+    status_msg = await message.reply("🖼 ပုံထဲက သီချင်းစာသားကို ဖတ်ပြီး ရှာနေပါတယ်...")
     tmp_img = os.path.join(DOWNLOAD_DIR, f"lyr_img_{chat_id}_{uuid.uuid4().hex[:6]}.jpg")
 
     try:
@@ -2755,7 +2766,7 @@ async def handle_voice_search(message: Message, media_id: str):
 
             # Step 2: Gemini 3 Flash Audio (handles spoken requests, singing, humming, covers, Burmese & English)
             if GEMINI_API_KEY:
-                await safe_edit_text("🤖 Gemini AI နဲ့ အသံ/သီချင်းစာသား နားထောင်ပြီး ရှာနေပါတယ်...", chat_id, status_msg.message_id)
+                await safe_edit_text("🎙 အသံနဲ့ သီချင်းစာသားကို အသေးစိတ် ရှာဖွေနေပါတယ်...", chat_id, status_msg.message_id)
                 ai_path = in_path
                 ai_mime = "audio/ogg"
 
@@ -2822,6 +2833,281 @@ async def handle_voice_search(message: Message, media_id: str):
     finally:
         cleanup_temp_files(prefix)
         free_memory()
+
+
+# ================= Artist / Singer Song Search (Paginated Catalog) =================
+ARTIST_COMPILATION_KEYWORDS = (
+    "nonstop",
+    "non-stop",
+    "non stop",
+    "full album",
+    "compilation",
+    "mashup",
+    "megamix",
+    "mixtape",
+    "interview",
+    "အင်တာဗျူး",
+    "collection",
+    "စုစည်းမှု",
+    "လက်ရွေးစင်",
+    "1 hour",
+    "2 hour",
+    "all songs",
+    "best songs of",
+    "top 10",
+    "top 20",
+    "playlist",
+)
+
+
+def extract_artist_intent(text: str) -> str | None:
+    """Detects natural queries like 'Bunny Phyoe သီချင်းများ', 'လေးဖြူ ရဲ့သီချင်းတွေ', 'အဆိုတော် G-Fatt', 'Taylor Swift songs'."""
+    if not text:
+        return None
+    s = text.strip()
+    if "\n" in s or len(s) > 85:
+        return None
+
+    # Prefix forms: "အဆိုတော် Bunny Phyoe", "singer Bunny Phyoe", "artist: Bunny Phyoe"
+    m_pre = re.match(r"^(?:အဆိုတော်|artist|singer)\s*[:：\-]?\s*(.+)$", s, flags=re.IGNORECASE)
+    if m_pre:
+        cand = m_pre.group(1).strip()
+        cand = re.sub(r"\s*(?:ရဲ့\s*)?(?:သီချင်းများ|သီချင်းတွေ|သီချင်းစုစည်းမှု|songs?)\s*$", "", cand, flags=re.IGNORECASE).strip()
+        if 2 <= len(cand) <= 60:
+            return cand
+
+    # Suffix forms: "Bunny Phyoe သီချင်းများ", "Bunny Phyoe ရဲ့ သီချင်းတွေ", "G-Fatt top songs"
+    m_suf = re.match(
+        r"^(.+?)\s*(?:(?:ရဲ့\s*)?(?:သီချင်းများ|သီချင်းတွေ|သီချင်းအားလုံး)|(?:top|best|all|hit)?\s*songs)$",
+        s,
+        flags=re.IGNORECASE,
+    )
+    if m_suf:
+        cand = m_suf.group(1).strip(" -–—:")
+        if 2 <= len(cand) <= 60 and len(cand.split()) <= 5:
+            return cand
+
+    return None
+
+
+def _normalize_track_dedupe_key(title: str, artist_tokens: list[str]) -> str:
+    t = (title or "").lower()
+    # Remove bracketed tags like (Official MV), [Lyrics Video], (Audio)
+    t = re.sub(r"[\(\[\{][^)\]\}]*[\)\]\}]", " ", t)
+    t = re.sub(
+        r"\b(?:official|music|video|audio|lyrics?|mv|hd|4k|hq|visualizer|live|cover|version|full|song|myanmar|burmese|ft|feat)\b",
+        " ",
+        t,
+    )
+    for tok in artist_tokens:
+        if len(tok) >= 2:
+            t = t.replace(tok, " ")
+    t = re.sub(r"[^0-9a-z\u1000-\u109f]+", "", t)
+    return t[:45]
+
+
+def _score_artist_song_item(item: dict, artist_tokens: list[str]) -> int:
+    title = (item.get("title") or "").lower()
+    channel = (item.get("channel") or "").lower()
+    combined = f"{title} {channel}"
+
+    for junk in NON_MUSIC_JUNK_KEYWORDS:
+        if junk in combined:
+            return -150
+
+    dur_s = _duration_str_to_seconds(item.get("duration") or "")
+    score = 0
+
+    # Individual songs are typically 1m - 10m; strongly penalize long compilations / nonstop mixes & tiny shorts
+    if 60 <= dur_s <= 540:
+        score += 24
+    elif 540 < dur_s <= 720:
+        score += 6
+    elif dur_s > 720:
+        score -= 70
+    elif 0 < dur_s < 40:
+        score -= 35
+
+    for comp_kw in ARTIST_COMPILATION_KEYWORDS:
+        if comp_kw in combined:
+            score -= 45
+
+    matched_tokens = 0
+    for tok in artist_tokens:
+        if len(tok) >= 2 and tok in combined:
+            matched_tokens += 1
+            score += 28
+            if tok in channel:
+                score += 10
+
+    if artist_tokens and matched_tokens == 0:
+        score -= 25
+
+    for kw in MUSIC_POSITIVE_KEYWORDS:
+        if kw in combined:
+            score += 10
+
+    return score
+
+
+def _search_artist_songs_sync(artist_name: str, max_items: int = 24) -> dict | None:
+    clean_artist = re.sub(r"\s+", " ", artist_name.strip())[:70]
+    if len(clean_artist) < 2:
+        return None
+
+    artist_tokens = [
+        t.lower()
+        for t in re.split(r"[\s\-–—,&/|()]+", clean_artist)
+        if len(t.strip()) >= 2
+    ]
+
+    queries = [
+        f"{clean_artist} official song",
+        f"{clean_artist} lyrics audio",
+    ]
+
+    batches: list[list[dict]] = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_search_youtube_sync, q, 14) for q in queries]
+        for fut in futs:
+            try:
+                batches.append(fut.result(timeout=18) or [])
+            except Exception:
+                batches.append([])
+
+    # Fallback plain query if parallel music queries came back sparse
+    total_raw = sum(len(b) for b in batches)
+    if total_raw < 5:
+        batches.append(_search_youtube_sync(clean_artist, max_results=14))
+
+    seen_urls: dict[str, tuple[int, dict]] = {}
+    for idx_q, items in enumerate(batches):
+        for rank_i, item in enumerate(items):
+            u = item.get("url") or ""
+            if not u:
+                continue
+            sc = _score_artist_song_item(item, artist_tokens)
+            sc += max(0, (2 - idx_q) * 4) + max(0, (8 - rank_i))
+            if u in seen_urls:
+                prev_sc, prev_item = seen_urls[u]
+                seen_urls[u] = (max(prev_sc, sc) + 18, prev_item)
+            else:
+                seen_urls[u] = (sc, item)
+
+    if not seen_urls:
+        return None
+
+    ranked = sorted(seen_urls.values(), key=lambda x: x[0], reverse=True)
+    # Deduplicate duplicate uploads of the exact same song while keeping the highest-scored version
+    picked: list[dict] = []
+    seen_song_keys: set[str] = set()
+
+    for sc, item in ranked:
+        if sc <= -50:
+            continue
+        dkey = _normalize_track_dedupe_key(item.get("title") or "", artist_tokens)
+        if dkey and len(dkey) >= 3 and dkey in seen_song_keys:
+            continue
+        if dkey and len(dkey) >= 3:
+            seen_song_keys.add(dkey)
+        picked.append(item)
+        if len(picked) >= max_items:
+            break
+
+    if not picked:
+        picked = [it for _, it in ranked[:max_items]]
+
+    return {
+        "artist": clean_artist,
+        "entries": picked,
+    }
+
+
+def render_artist_page(art_key: str, page: int = 0) -> tuple[str, InlineKeyboardMarkup] | tuple[None, None]:
+    data = user_artist_lists.get(art_key)
+    if not data:
+        return None, None
+
+    entries = data["entries"]
+    per_page = 8
+    total_pages = max(1, (len(entries) + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    chunk = entries[start : start + per_page]
+
+    lines = [
+        f"🎤 <b>အဆိုတော်:</b> {html.escape(data['artist'])}",
+        f"📄 စာမျက်နှာ {page + 1}/{total_pages} (သီချင်း {len(entries)} ပုဒ်)\n",
+    ]
+    buttons = []
+    for offset, item in enumerate(chunk):
+        idx = start + offset
+        dur_p = f" [{item['duration']}]" if item.get("duration") else ""
+        ch_p = f" • {html.escape(item['channel'][:22])}" if item.get("channel") else ""
+        lines.append(f"<b>{idx + 1}.</b> {html.escape(item['title'][:65])}{dur_p}{ch_p}")
+        btn_lbl = f"{idx + 1}. {item['title'][:36]}{'…' if len(item['title']) > 36 else ''}{dur_p}"
+        buttons.append([InlineKeyboardButton(text=btn_lbl, callback_data=f"art_pick|{art_key}|{idx}|{page}")])
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="◀️ ရှေ့", callback_data=f"art_page|{art_key}|{page - 1}"))
+    if page < total_pages - 1:
+        nav.append(InlineKeyboardButton(text="နောက် ▶️", callback_data=f"art_page|{art_key}|{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    buttons.append([InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg")])
+    lines.append("\n👇 ဒေါင်းချင်တဲ့ သီချင်းကို နှိပ်ရွေးပါ:")
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+async def handle_artist_search(message: Message, artist_name: str, edit_msg_id: int | None = None):
+    global artist_search_hits
+    clean_artist = artist_name.strip()
+    if len(clean_artist) < 2:
+        await message.reply("⚠️ ရှာချင်တဲ့ အဆိုတော်နာမည်ကို အနည်းဆုံး စာလုံး ၂ လုံး ရိုက်ပို့ပေးပါ။")
+        return
+
+    artist_search_hits += 1
+    if edit_msg_id:
+        status_msg_id = edit_msg_id
+        await safe_edit_text(
+            f"🎤 <b>{html.escape(clean_artist[:70])}</b> ရဲ့ သီချင်းများကို ရှာဖွေနေပါတယ်...",
+            message.chat.id,
+            status_msg_id,
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        sm = await message.reply(
+            f"🎤 <b>{html.escape(clean_artist[:70])}</b> ရဲ့ သီချင်းများကို ရှာဖွေနေပါတယ်...",
+            parse_mode=ParseMode.HTML,
+        )
+        status_msg_id = sm.message_id
+
+    async with extract_semaphore:
+        art_data = await asyncio.to_thread(_search_artist_songs_sync, clean_artist, 24)
+
+    if not art_data or not art_data.get("entries"):
+        await safe_edit_text(
+            f"❌ <b>{html.escape(clean_artist[:70])}</b> ရဲ့ သီချင်းများ ရှာမတွေ့ပါ။ အဆိုတော်နာမည် စာလုံးပေါင်း ပြန်စစ်ကြည့်ပါ။",
+            message.chat.id,
+            status_msg_id,
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if len(user_artist_lists) >= 150:
+        user_artist_lists.pop(next(iter(user_artist_lists)), None)
+    art_key = uuid.uuid4().hex[:8]
+    user_artist_lists[art_key] = art_data
+
+    text_out, markup = render_artist_page(art_key, 0)
+    await safe_edit_text(
+        text_out,
+        message.chat.id,
+        status_msg_id,
+        reply_markup=markup,
+        parse_mode=ParseMode.HTML,
+    )
 
 
 # ================= Spotify Link -> YouTube Audio/Video Resolver =================
@@ -3178,7 +3464,7 @@ def build_media_tools_menu(media_id: str, kind: str) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🔊 Bass Boost", callback_data=f"mt|bass|{media_id}"),
         ]
     )
-    rows.append([InlineKeyboardButton(text="🎧 ဘာသီချင်းလဲ? (Shazam + AI)", callback_data=f"mt|shazam|{media_id}")])
+    rows.append([InlineKeyboardButton(text="🎧 ဘာသီချင်းလဲ? (သီချင်းရှာမယ်)", callback_data=f"mt|shazam|{media_id}")])
     rows.append([InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -3229,7 +3515,7 @@ async def run_media_tool_job(
             else ""
         )
         await safe_edit_text(
-            f"❌ သီချင်းဖော်ထုတ်ရန် <code>shazamio</code> သို့မဟုတ် <code>GEMINI_API_KEY</code> မရှိသေးပါ။{hint}",
+            f"❌ သီချင်းဖော်ထုတ်စနစ် ခဏအသုံးပြုမရသေးပါ။{hint}",
             chat_id,
             msg_id,
             parse_mode=ParseMode.HTML,
@@ -3530,7 +3816,7 @@ async def run_media_tool_job(
 
                 # Shazam မမိရင် (Cover / Slowed / ကိုယ်တိုင်ဆိုပြ / စကားပြောသံ) Gemini 3 Flash Audio နဲ့ Auto ထပ်ရှာမည်
                 if GEMINI_API_KEY:
-                    await safe_edit_text("🤖 Shazam မမိလို့ Gemini AI Audio နဲ့ ထပ်မံစစ်ဆေးနေပါတယ်...", chat_id, msg_id)
+                    await safe_edit_text("🎧 အသံကို အသေးစိတ် ထပ်မံစစ်ဆေးနေပါတယ်...", chat_id, msg_id)
                     ai_clip = os.path.join(DOWNLOAD_DIR, f"{prefix}ai_clip.mp3")
                     ok_ai, err_ai = await asyncio.to_thread(
                         _run_ffmpeg_sync,
@@ -3548,8 +3834,8 @@ async def run_media_tool_job(
                         user_id,
                         msg_id,
                         ai_res,
-                        "🎧 <b>AI အသံဖြင့် သီချင်းတွေ့ပါပြီ!</b>",
-                        not_found_msg="❌ Shazam ရော Gemini AI မှာပါ ဒီအသံထဲက သီချင်းကို ရှာမတွေ့ပါ။",
+                        "🎧 <b>အသံဖြင့် သီချင်းတွေ့ပါပြီ!</b>",
+                        not_found_msg="❌ ဒီအသံထဲက သီချင်းကို ရှာမတွေ့ပါ။",
                     )
                     return
 
@@ -4563,6 +4849,36 @@ async def handle_search_cmd(message: Message):
     await handle_youtube_search(message, query)
 
 
+@dp.message(Command("artist", "singer"))
+async def handle_artist_cmd(message: Message):
+    if not message.from_user:
+        return
+    if is_user_banned(message.from_user.id):
+        if message.chat.type == "private":
+            await message.reply("🚫 သင့်အကောင့်ကို Bot အသုံးပြုခွင့် ပိတ်ထားပါတယ်။")
+        return
+    if message.chat.type == "private" and not await is_user_allowed(message.from_user):
+        await send_force_sub_prompt(message.chat.id)
+        return
+
+    parts = (message.text or "").split(None, 1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.reply(
+            "🎤 <b>အဆိုတော်နာမည်နဲ့ သီချင်းများ ရှာနည်း</b>\n\n"
+            "• <code>/artist Bunny Phyoe</code>\n"
+            "• <code>/artist လေးဖြူ</code>\n"
+            "• <code>/artist G-Fatt</code>\n"
+            "• <code>/artist Taylor Swift</code>\n\n"
+            "💡 <code>/artist</code> မထည့်ဘဲ <code>Bunny Phyoe သီချင်းများ</code> (သို့) <code>G-Fatt songs</code> လို့ ရိုက်ပို့လည်း တန်းရှာပေးပါတယ်။",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    artist_q = parts[1].strip()
+    notify_if_watched(message.from_user, f"အဆိုတော်သီချင်းရှာသည် (/artist): {artist_q[:120]}")
+    await handle_artist_search(message, artist_q)
+
+
 @dp.message(Command("lyrics"))
 async def handle_lyrics_cmd(message: Message):
     if not message.from_user:
@@ -4802,7 +5118,7 @@ async def send_stats(message: Message):
         f"• VPS Disk: {disk_line}{uptime_part}\n"
         f"• Workers: {active_workers_count}/{MAX_WORKERS} busy | Queue: {q_size}/{MAX_QUEUE_SIZE}\n"
         f"• Cache Hits (1s): {cache_hits} (RAM: {ram_cache_count}) | Direct CDN: {direct_cdn_hits}\n"
-        f"• Group Auto-DL: {group_auto_hits} | Inline: {inline_query_hits} | Spotify: {spotify_hits} | Tools: {media_tools_hits} | Lyrics/Photo: {lyrics_search_hits} | Voice: {voice_search_hits}\n"
+        f"• Group Auto-DL: {group_auto_hits} | Inline: {inline_query_hits} | Spotify: {spotify_hits} | Tools: {media_tools_hits} | Lyrics/Photo: {lyrics_search_hits} | Voice: {voice_search_hits} | Artist: {artist_search_hits}\n"
         f"• Gemini AI: {get_gemini_status_label()}\n"
         f"• Database: {db_status_msg}\n"
         f"• Users: {total_u} ဦး (Verified: {verified_u} | Blocked: {blocked_u} | Banned: {len(banned_users)})\n"
@@ -5250,7 +5566,7 @@ async def send_welcome(message: Message):
     welcome_text = (
         "မင်္ဂလာပါ! 🎬🎵🖼 All-in-One Downloader Bot မှ ကြိုဆိုပါတယ်။\n\n"
         "• <b>Link ပို့ပြီးဒေါင်းရန်:</b> TikTok, YouTube (+ Playlist), Spotify, Facebook, Instagram, Pinterest & X Link တွေကို ပို့လိုက်ပါ။\n"
-        "• <b>AI သီချင်းရှာရန် (စာသား / ပုံ / အသံ):</b> သီချင်းနာမည်၊ စာသား (<code>/lyrics</code>)၊ Lyric ပုံ သို့မဟုတ် <b>🎙 Voice Note</b> (ပြောပြ/ဆိုပြ/ဖွင့်ပြ) ပို့ရုံနဲ့ တန်းရှာဒေါင်းနိုင်ပါတယ်။\n"
+        "• <b>သီချင်းရှာရန် (နာမည် / အဆိုတော် / စာသား / ပုံ / အသံ):</b> သီချင်းနာမည်၊ အဆိုတော်နာမည် (<code>/artist</code>)၊ စာသား (<code>/lyrics</code>)၊ Lyric ပုံ သို့မဟုတ် <b>🎙 Voice Note</b> (ပြောပြ/ဆိုပြ/ဖွင့်ပြ) ပို့ရုံနဲ့ တန်းရှာဒေါင်းနိုင်ပါတယ်။\n"
         "• <b>Media Tools:</b> ဗီဒီယို/သီချင်းဖိုင် Forward ပို့လိုက်ရုံနဲ့ <b>MP3 ခွဲထုတ်၊ Video Note (အဝိုင်း)၊ Trim ဖြတ်၊ Slowed+Reverb၊ Bass Boost နဲ့ Shazam</b> သုံးနိုင်ပါတယ်။\n"
         f"• <b>Inline & Group:</b> Chat တိုင်းမှာ {inline_hint} ရိုက်ရှာနိုင်ပြီး Group ထဲထည့်ထားရင် Auto ဒေါင်းပေးပါတယ်။\n"
         "• <b>Invite & Rank:</b> <code>/invite</code> နဲ့ သူငယ်ချင်းဖိတ်ပြီး <code>/top</code> မှာ အဆင့်ကြည့်နိုင်ပါတယ်။\n\n"
@@ -5458,7 +5774,10 @@ async def handle_link_or_search(message: Message):
 
     url = extract_first_url(text)
     if not url:
-        if looks_like_lyrics_text(text):
+        artist_intent = extract_artist_intent(text)
+        if artist_intent:
+            await handle_artist_search(message, artist_intent)
+        elif looks_like_lyrics_text(text):
             await handle_lyrics_search(message, text)
         else:
             await handle_youtube_search(message, text)
@@ -5672,6 +5991,63 @@ async def handle_callbacks(call: CallbackQuery):
             chat_id,
             msg_id,
             reply_markup=build_main_menu(lid),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    # Artist Song Catalog: open from query, paginate, or pick a song
+    if parts[0] == "art_q" and len(parts) == 2:
+        if call.message.chat.type == "private" and not await is_user_allowed(call.from_user):
+            await call.answer("❌ Channel ကို အရင် Join ပါ!", show_alert=True)
+            await send_force_sub_prompt(chat_id)
+            return
+        artist_q = user_search_queries.get(parts[1])
+        if not artist_q:
+            await call.answer("⚠️ ရှာဖွေမှု သက်တမ်းကုန်သွားပါပြီ။ အဆိုတော်နာမည် ပြန်ပို့ပေးပါ။", show_alert=True)
+            return
+        await call.answer("🎤 အဆိုတော်ရဲ့ သီချင်းများ ရှာနေပါတယ်...")
+        asyncio.create_task(handle_artist_search(call.message, artist_q, edit_msg_id=msg_id))
+        return
+
+    if parts[0] == "art_page" and len(parts) == 3:
+        _, art_key, page_s = parts
+        page_num = int(page_s) if page_s.isdigit() else 0
+        text_out, markup = render_artist_page(art_key, page_num)
+        if not text_out:
+            await call.answer("⚠️ သီချင်းစာရင်း သက်တမ်းကုန်သွားပါပြီ။ /artist နဲ့ ပြန်ရှာပေးပါ။", show_alert=True)
+            return
+        await call.answer()
+        await safe_edit_text(text_out, chat_id, msg_id, reply_markup=markup, parse_mode=ParseMode.HTML)
+        return
+
+    if parts[0] == "art_pick" and len(parts) in (3, 4):
+        art_key = parts[1]
+        idx_s = parts[2]
+        back_page = int(parts[3]) if (len(parts) == 4 and parts[3].isdigit()) else 0
+        art_data = user_artist_lists.get(art_key)
+        if not art_data or not idx_s.isdigit() or int(idx_s) >= len(art_data["entries"]):
+            await call.answer("⚠️ သီချင်းစာရင်း သက်တမ်းကုန်သွားပါပြီ။", show_alert=True)
+            return
+        entry = art_data["entries"][int(idx_s)]
+        await call.answer()
+        lid = store_user_link(entry["url"], title=entry["title"])
+        dur_p = f" [{entry['duration']}]" if entry.get("duration") else ""
+        kb_rows = [
+            [InlineKeyboardButton(text="⚡ M4A (အမြန်ဆုံး • မူရင်းအသံ)", callback_data=f"dl|mp3|m4a|{lid}")],
+            [
+                InlineKeyboardButton(text="🎧 MP3 320", callback_data=f"dl|mp3|320|{lid}"),
+                InlineKeyboardButton(text="🎬 Video (MP4)", callback_data=f"menu|video|{lid}"),
+            ],
+            [InlineKeyboardButton(text="🖼 Thumbnail", callback_data=f"dl|photo|best|{lid}")],
+            [InlineKeyboardButton(text="🔙 အဆိုတော်စာရင်းသို့ ပြန်သွားမယ်", callback_data=f"art_page|{art_key}|{back_page}")],
+        ]
+        await safe_edit_text(
+            f"🎤 <b>{html.escape(art_data['artist'])}</b>\n"
+            f"🎵 <b>{html.escape(entry['title'][:90])}</b>{dur_p}\n\n"
+            f"📥 ဘယ် Format နဲ့ ဒေါင်းချင်ပါသလဲ?",
+            chat_id,
+            msg_id,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
             parse_mode=ParseMode.HTML,
         )
         return
@@ -6677,6 +7053,7 @@ async def setup_bot_commands():
     default_cmds = [
         BotCommand(command="start", description="Bot စတင်အသုံးပြုရန်"),
         BotCommand(command="search", description="YouTube သီချင်း / ဗီဒီယို ရှာရန်"),
+        BotCommand(command="artist", description="အဆိုတော်နာမည်နဲ့ သီချင်းများ ရှာရန်"),
         BotCommand(command="lyrics", description="သီချင်းစာသား / Lyric ပုံနဲ့ ရှာရန်"),
         BotCommand(command="invite", description="သူငယ်ချင်း ဖိတ်ခေါ်ရန်"),
         BotCommand(command="top", description="အဆင့်ဇယား (Leaderboard) ကြည့်ရန်"),
