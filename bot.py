@@ -3692,40 +3692,98 @@ def _clean_lyrics_text_output(raw: str) -> str:
     return "\n".join(cleaned_lines).strip()
 
 
+def _normalize_allcaps_lyrics(text: str) -> str:
+    """Converts screaming ALL-CAPS fan-video lyrics into clean natural sentence case while keeping I/I'm/I'll/I've/I'd capitalized."""
+    if not text:
+        return ""
+    latin_letters = [ch for ch in text if "A" <= ch <= "Z" or "a" <= ch <= "z"]
+    if len(latin_letters) < 40:
+        return text
+    upper_ratio = sum(1 for ch in latin_letters if "A" <= ch <= "Z") / len(latin_letters)
+    if upper_ratio < 0.82:
+        return text
+
+    out_lines: list[str] = []
+    for raw_ln in text.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            out_lines.append("")
+            continue
+        low = ln.lower()
+        # Capitalize first alphabetical character in the line
+        low = re.sub(r'^([^a-zA-Z]*)([a-z])', lambda m: m.group(1) + m.group(2).upper(), low)
+        # Capitalize standalone pronoun I and contractions (I'm, I'll, I've, I'd)
+        low = re.sub(r"\bi(?='(?:m|ll|ve|d)\b|\b)", "I", low)
+        # Capitalize letter right after opening quote or sentence-ending punctuation
+        low = re.sub(r'([.!?]\s+|["“]\s*)([a-z])', lambda m: m.group(1) + m.group(2).upper(), low)
+        out_lines.append(low)
+    return "\n".join(out_lines)
+
+
 def _fetch_lrclib_full_lyrics_sync(query: str, title_hint: str = "") -> dict | None:
-    clean_q = re.sub(r"[\(\[\{][^)\]\}]*[\)\]\}]", " ", (query or "").strip())
+    raw_q = (query or "").strip()
+    clean_q = re.sub(r"[\(\[\{][^)\]\}]*[\)\]\}]", " ", raw_q)
     clean_q = re.sub(
-        r"\b(?:official|music|video|audio|lyrics?|mv|hd|4k|hq|visualizer|full|song)\b",
+        r"\b(?:official|music|video|audio|lyrics?|mv|hd|4k|hq|visualizer|full|song|taylors?\s+version)\b",
         " ",
         clean_q,
         flags=re.IGNORECASE,
     )
-    clean_q = re.sub(r"\s+", " ", clean_q).strip()[:120]
+    clean_q = re.sub(r"\s+", " ", clean_q).strip(" -–—|")[:120]
     if len(clean_q) < 2:
         return None
 
+    # Build ordered LRCLIB queries: exact cleaned, space-joined (without dash), and split Artist + Track if "Artist - Title"
+    param_attempts: list[dict] = []
+    if " - " in clean_q:
+        p_left, p_right = [x.strip() for x in clean_q.split(" - ", 1)]
+        if len(p_left) >= 2 and len(p_right) >= 2:
+            param_attempts.append({"track_name": p_right[:80], "artist_name": p_left[:80]})
+            param_attempts.append({"track_name": p_left[:80], "artist_name": p_right[:80]})
+        param_attempts.append({"q": f"{p_left} {p_right}"[:120]})
+    else:
+        param_attempts.append({"q": clean_q})
+
+    ref_blob = re.sub(
+        r"\b(?:official|music|video|audio|lyrics?|mv|hd|4k|hq|visualizer|full|song)\b",
+        " ",
+        (title_hint or clean_q),
+        flags=re.IGNORECASE,
+    )
     ref_tokens = [
         t.lower()
-        for t in re.split(r"[\s\-–—,&/|()]+", (title_hint or clean_q))
+        for t in re.split(r"[\s\-–—,&/|()\[\]'\"]+", ref_blob)
         if len(t.strip()) >= 2
     ]
 
-    try:
-        r = requests.get(
-            "https://lrclib.net/api/search",
-            params={"q": clean_q},
-            headers=BROWSER_HEADERS,
-            timeout=9,
-        )
-        if r.status_code != 200:
-            return None
-        arr = r.json()
-        if not isinstance(arr, list) or not arr:
-            return None
+    yt_proxy, _ = get_youtube_proxy(auto_start=False)
+    proxy_chain = [None, {"http": yt_proxy, "https": yt_proxy}] if yt_proxy else [None]
 
-        best_item = None
-        best_score = -1
-        for item in arr[:8]:
+    best_item = None
+    best_score = -1
+
+    for params in param_attempts[:3]:
+        arr = None
+        for px in proxy_chain:
+            try:
+                r = requests.get(
+                    "https://lrclib.net/api/search",
+                    params=params,
+                    headers=BROWSER_HEADERS,
+                    proxies=px,
+                    timeout=9,
+                )
+                if r.status_code == 200:
+                    data = r.json()
+                    if isinstance(data, list):
+                        arr = data
+                        break
+            except Exception as e:
+                print(f"[LRCLIB Full Lyrics Error px={bool(px)}]: {e}")
+        if not arr:
+            continue
+
+        for item in arr[:10]:
             if not isinstance(item, dict):
                 continue
             plain = (item.get("plainLyrics") or "").strip()
@@ -3742,9 +3800,16 @@ def _fetch_lrclib_full_lyrics_sync(query: str, title_hint: str = "") -> dict | N
             if ref_tokens and matches == 0:
                 continue
 
-            sc = matches * 25 + (10 if plain else 5)
+            sc = matches * 25 + (12 if plain else 6)
             if t_name.lower() == clean_q.lower():
-                sc += 30
+                sc += 35
+            if "track_name" in params and t_name.lower() == params["track_name"].lower():
+                sc += 40
+            if "artist_name" in params and params["artist_name"].lower() in a_name.lower():
+                sc += 35
+            # Prefer properly stanza-formatted lyrics over wall-of-text
+            if "\n\n" in lyr:
+                sc += 8
             if sc > best_score:
                 best_score = sc
                 best_item = {
@@ -3753,10 +3818,10 @@ def _fetch_lrclib_full_lyrics_sync(query: str, title_hint: str = "") -> dict | N
                     "lyrics": _clean_lyrics_text_output(lyr),
                     "source": "database",
                 }
-        return best_item
-    except Exception as e:
-        print(f"[LRCLIB Full Lyrics Error]: {e}")
-    return None
+        if best_item and best_score >= 60:
+            break
+
+    return best_item
 
 
 def _extract_lyrics_from_description(desc: str) -> str | None:
@@ -3805,10 +3870,11 @@ def _extract_lyrics_from_description(desc: str) -> str | None:
     avg_len = sum(len(x) for x in non_empty) / len(non_empty)
     if avg_len > 95:
         return None
-    return cleaned
+    return _normalize_allcaps_lyrics(cleaned)
 
 
 def _parse_subtitle_payload(raw_text: str, ext: str) -> str | None:
+    """Parses YouTube json3 / vtt / srv1 subtitles and STRICTLY sorts cues chronologically by timestamp so reversed caption files never output upside down."""
     if not raw_text:
         return None
     lines_out: list[str] = []
@@ -3816,26 +3882,73 @@ def _parse_subtitle_payload(raw_text: str, ext: str) -> str | None:
     if ext == "json3":
         try:
             obj = json.loads(raw_text)
-            for ev in obj.get("events") or []:
+            timed_rows: list[tuple[int, int, str]] = []
+            for idx, ev in enumerate(obj.get("events") or []):
+                if not isinstance(ev, dict):
+                    continue
                 segs = ev.get("segs") or []
                 piece = "".join(str(s.get("utf8") or "") for s in segs).replace("\n", " ").strip()
+                piece = re.sub(r"\s+", " ", piece).strip()
                 if piece and piece != "[Music]" and not re.fullmatch(r"\[.*?\]", piece):
-                    lines_out.append(piece)
+                    t_ms = int(ev.get("tStartMs") or 0)
+                    timed_rows.append((t_ms, idx, piece))
+            timed_rows.sort(key=lambda r: (r[0], r[1]))
+            lines_out = [r[2] for r in timed_rows]
         except Exception:
             return None
+    elif ext == "srv1" or "<text " in raw_text[:400]:
+        try:
+            timed_xml: list[tuple[float, int, str]] = []
+            for idx, m in enumerate(re.finditer(r'<text\b[^>]*?start=["\']([\d.]+)["\'][^>]*>(.*?)</text>', raw_text, flags=re.IGNORECASE | re.DOTALL)):
+                start_s = float(m.group(1))
+                body = re.sub(r"<[^>]+>", "", m.group(2))
+                body = html.unescape(body).replace("\n", " ").strip()
+                body = re.sub(r"\s+", " ", body)
+                if body and not re.fullmatch(r"\[.*?\]", body):
+                    timed_xml.append((start_s, idx, body))
+            timed_xml.sort(key=lambda r: (r[0], r[1]))
+            lines_out = [r[2] for r in timed_xml]
+        except Exception:
+            lines_out = []
     else:
+        # WebVTT / SRT cue parser with chronological timestamp sorting
+        timed_cues: list[tuple[float, int, list[str]]] = []
+        cur_start: float | None = None
+        cur_lines: list[str] = []
+        cue_idx = 0
+
+        def _flush_cue():
+            nonlocal cur_start, cur_lines, cue_idx
+            if cur_lines:
+                timed_cues.append((cur_start if cur_start is not None else float(cue_idx), cue_idx, list(cur_lines)))
+                cue_idx += 1
+            cur_lines = []
+            cur_start = None
+
         for raw_ln in raw_text.splitlines():
             ln = raw_ln.strip()
             if not ln:
+                _flush_cue()
                 continue
             if ln.startswith(("WEBVTT", "Kind:", "Language:", "NOTE")):
                 continue
-            if "-->" in ln or ln.isdigit():
+            if "-->" in ln:
+                _flush_cue()
+                left_ts = ln.split("-->", 1)[0].strip().replace(",", ".")
+                parsed_ts = parse_timestamp_seconds(left_ts)
+                cur_start = parsed_ts if parsed_ts is not None else float(cue_idx)
+                continue
+            if ln.isdigit() and cur_start is None:
                 continue
             ln = re.sub(r"<[^>]+>", "", ln)
             ln = html.unescape(ln).strip()
             if ln and not re.fullmatch(r"\[.*?\]", ln):
-                lines_out.append(ln)
+                cur_lines.append(ln)
+        _flush_cue()
+
+        timed_cues.sort(key=lambda c: (c[0], c[1]))
+        for _, _, cue_lns in timed_cues:
+            lines_out.extend(cue_lns)
 
     deduped: list[str] = []
     for ln in lines_out:
@@ -3846,8 +3959,7 @@ def _parse_subtitle_payload(raw_text: str, ext: str) -> str | None:
     non_empty = [x for x in cleaned.splitlines() if x.strip()]
     if len(non_empty) < 6 or len(cleaned) < 120:
         return None
-    return cleaned
-
+    return _normalize_allcaps_lyrics(cleaned)
 
 def _fetch_youtube_info_and_lyrics_sync(url: str) -> tuple[dict | None, str | None, str]:
     """Extracts YT metadata + checks description & manual subtitles for full lyrics. Returns (info, lyrics_or_none, source_tag)."""
@@ -5103,10 +5215,22 @@ def _save_lyrics_cache_firestore_sync(cache_key: str, entry: dict):
         print(f"[Lyrics Firestore Write Error]: {e}")
 
 
+LYRICS_CACHE_VERSION = 2
+
+
+def _is_valid_cached_lyrics_entry(entry: dict | None) -> bool:
+    if not isinstance(entry, dict) or not entry.get("lyrics"):
+        return False
+    # Auto-expire v1 entries that were saved before subtitle timestamp sorting & LRCLIB-first priority
+    if int(entry.get("v") or 1) < LYRICS_CACHE_VERSION:
+        return False
+    return True
+
+
 def _store_lyrics_cache(cache_key: str, title: str, artist: str, lyrics: str, url: str = ""):
     if not cache_key or not lyrics:
         return
-    entry = {"title": title, "artist": artist, "lyrics": lyrics, "url": url}
+    entry = {"v": LYRICS_CACHE_VERSION, "title": title, "artist": artist, "lyrics": lyrics, "url": url}
     with cache_lock:
         if len(lyrics_text_cache) >= 200:
             lyrics_text_cache.pop(next(iter(lyrics_text_cache)), None)
@@ -5120,11 +5244,11 @@ async def _get_cached_lyrics(cache_key: str) -> dict | None:
         return None
     with cache_lock:
         cached = lyrics_text_cache.get(cache_key)
-    if cached and cached.get("lyrics"):
+    if _is_valid_cached_lyrics_entry(cached):
         return cached
     if firestore_db is not None:
         fs_cached = await asyncio.to_thread(_fetch_lyrics_cache_firestore_sync, cache_key)
-        if fs_cached and fs_cached.get("lyrics"):
+        if _is_valid_cached_lyrics_entry(fs_cached):
             with cache_lock:
                 if len(lyrics_text_cache) >= 200:
                     lyrics_text_cache.pop(next(iter(lyrics_text_cache)), None)
@@ -5216,6 +5340,7 @@ async def handle_get_lyrics_by_url(
             lyrics_text = None
             debug_note = ""
 
+            yt_lyrics_fallback = None
             if is_youtube_url(url):
                 yt_info, yt_lyrics, _ = await asyncio.to_thread(_fetch_youtube_info_and_lyrics_sync, url)
                 if isinstance(yt_info, dict):
@@ -5225,9 +5350,10 @@ async def handle_get_lyrics_by_url(
                     if uploader and uploader.lower() != "unknown":
                         artist = uploader[:60]
                 if yt_lyrics:
-                    lyrics_text = yt_lyrics
+                    yt_lyrics_fallback = yt_lyrics
 
-            if not lyrics_text and title:
+            # Prefer official LRCLIB database FIRST (studio-accurate order, casing & stanzas) over messy fan-channel YT captions/descriptions
+            if title:
                 lrc_res = await asyncio.to_thread(_fetch_lrclib_full_lyrics_sync, title, title)
                 if lrc_res and lrc_res.get("lyrics"):
                     lyrics_text = lrc_res["lyrics"]
@@ -5235,6 +5361,9 @@ async def handle_get_lyrics_by_url(
                         title = lrc_res["title"]
                     if lrc_res.get("artist"):
                         artist = lrc_res["artist"]
+
+            if not lyrics_text and yt_lyrics_fallback:
+                lyrics_text = yt_lyrics_fallback
 
             if not lyrics_text and is_youtube_url(url):
                 cm_lyrics = await asyncio.to_thread(_fetch_youtube_comment_lyrics_sync, url)
@@ -5378,7 +5507,11 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
             lyrics_text = None
             debug_note = ""
 
-            lrc_res = await asyncio.to_thread(_fetch_lrclib_full_lyrics_sync, clean_q, clean_q)
+            # Try LRCLIB with YouTube-enriched title first (e.g. "Taylor Swift - Love Story"), then raw query
+            lrc_query_primary = title if (title and clean_q.lower() in title.lower()) else clean_q
+            lrc_res = await asyncio.to_thread(_fetch_lrclib_full_lyrics_sync, lrc_query_primary, f"{clean_q} {title}")
+            if not lrc_res and lrc_query_primary.lower() != clean_q.lower():
+                lrc_res = await asyncio.to_thread(_fetch_lrclib_full_lyrics_sync, clean_q, f"{clean_q} {title}")
             if lrc_res and lrc_res.get("lyrics"):
                 lyrics_text = lrc_res["lyrics"]
                 title = lrc_res.get("title") or title
@@ -5405,24 +5538,27 @@ async def handle_get_lyrics_by_query(message: Message, query: str):
                     ch0 = str(yt_info0.get("uploader") or yt_info0.get("channel") or "").strip()
                     if ch0 and ch0.lower() != "unknown" and not artist:
                         artist = ch0[:60]
-                best_sub = None
-                best_desc = None
-                for _, lyr_cand, src_tag in scanned:
-                    if not lyr_cand:
-                        continue
-                    if src_tag == "subtitles" and not best_sub:
-                        best_sub = lyr_cand
-                    elif not best_desc:
-                        best_desc = lyr_cand
-                if best_sub or best_desc:
-                    lyrics_text = best_sub or best_desc
 
-            if not lyrics_text and title and title.lower() != clean_q.lower():
-                lrc_res2 = await asyncio.to_thread(_fetch_lrclib_full_lyrics_sync, title, title)
-                if lrc_res2 and lrc_res2.get("lyrics"):
-                    lyrics_text = lrc_res2["lyrics"]
-                    title = lrc_res2.get("title") or title
-                    artist = lrc_res2.get("artist") or artist
+                # Retry LRCLIB once more with full YT metadata title before accepting fan-channel YT captions/descriptions
+                if title and title.lower() != lrc_query_primary.lower():
+                    lrc_res2 = await asyncio.to_thread(_fetch_lrclib_full_lyrics_sync, title, title)
+                    if lrc_res2 and lrc_res2.get("lyrics"):
+                        lyrics_text = lrc_res2["lyrics"]
+                        title = lrc_res2.get("title") or title
+                        artist = lrc_res2.get("artist") or artist
+
+                if not lyrics_text:
+                    best_sub = None
+                    best_desc = None
+                    for _, lyr_cand, src_tag in scanned:
+                        if not lyr_cand:
+                            continue
+                        if src_tag == "subtitles" and not best_sub:
+                            best_sub = lyr_cand
+                        elif not best_desc:
+                            best_desc = lyr_cand
+                    if best_sub or best_desc:
+                        lyrics_text = best_sub or best_desc
 
             if not lyrics_text and yt_matches:
                 for cm_cand in yt_matches[:2]:
