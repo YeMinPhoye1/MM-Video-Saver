@@ -1899,8 +1899,9 @@ def _build_gemini_targets() -> list[tuple[str, str, str]]:
         for m in models
     ]
 
+    # AIStudio endpoint ကို အရင်ဆုံး တိုက်ရိုက်ခေါ်မည် (AQ. / AIza ၂ မျိုးလုံး မြန်ဆန်ပြီး Vertex 403 စောင့်ချိန် မကုန်တော့ပါ)
     if GEMINI_API_KEY.startswith("AQ."):
-        return vertex_targets + studio_targets[:2]
+        return studio_targets + vertex_targets[:2]
     return studio_targets + vertex_targets[:1]
 
 
