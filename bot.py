@@ -1027,17 +1027,46 @@ def add_user_favorite(user_id: int, url: str, title: str = "") -> tuple[bool, in
     return True, len(snap)
 
 
-def remove_user_favorite(user_id: int, fav_id: str) -> bool:
+def remove_user_favorite(user_id: int, fav_id: str) -> tuple[bool, str]:
+    removed_title = ""
     with users_lock:
         cur = list(user_favorites.get(user_id) or [])
-        new_list = [it for it in cur if it.get("id") != fav_id]
-        if len(new_list) == len(cur):
-            return False
+        new_list = []
+        for it in cur:
+            if it.get("id") == fav_id and not removed_title:
+                removed_title = it.get("title") or "Saved Track"
+                continue
+            new_list.append(it)
+        if not removed_title:
+            return False, ""
         user_favorites[user_id] = new_list
         snap = list(new_list)
     if firestore_db is not None:
         asyncio.create_task(asyncio.to_thread(_save_user_favorites_firestore_sync, user_id, snap))
-    return True
+    return True, removed_title
+
+
+def remove_user_favorite_by_index(user_id: int, index_1based: int) -> tuple[bool, str]:
+    with users_lock:
+        cur = list(user_favorites.get(user_id) or [])
+        if index_1based < 1 or index_1based > len(cur):
+            return False, ""
+        removed = cur.pop(index_1based - 1)
+        user_favorites[user_id] = cur
+        snap = list(cur)
+    if firestore_db is not None:
+        asyncio.create_task(asyncio.to_thread(_save_user_favorites_firestore_sync, user_id, snap))
+    return True, (removed.get("title") or "Saved Track")
+
+
+def clear_user_favorites(user_id: int) -> int:
+    with users_lock:
+        cur = list(user_favorites.get(user_id) or [])
+        count = len(cur)
+        user_favorites[user_id] = []
+    if count > 0 and firestore_db is not None:
+        asyncio.create_task(asyncio.to_thread(_save_user_favorites_firestore_sync, user_id, []))
+    return count
 
 
 def render_favorites_page(user_id: int, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
@@ -1066,8 +1095,13 @@ def render_favorites_page(user_id: int, page: int = 0) -> tuple[str, InlineKeybo
         idx = start + offset + 1
         t = it.get("title") or "Saved Track"
         lines.append(f"<b>{idx}.</b> {html.escape(t[:68])}")
-        btn_lbl = f"{idx}. {t[:36]}{'…' if len(t) > 36 else ''}"
-        buttons.append([InlineKeyboardButton(text=btn_lbl, callback_data=f"fav|open|{it['id']}|{page}")])
+        btn_lbl = f"🎵 {idx}. {t[:28]}{'…' if len(t) > 28 else ''}"
+        buttons.append(
+            [
+                InlineKeyboardButton(text=btn_lbl, callback_data=f"fav|open|{it['id']}|{page}"),
+                InlineKeyboardButton(text="🗑", callback_data=f"fav|del|{it['id']}|{page}"),
+            ]
+        )
 
     nav = []
     if page > 0:
@@ -1076,8 +1110,13 @@ def render_favorites_page(user_id: int, page: int = 0) -> tuple[str, InlineKeybo
         nav.append(InlineKeyboardButton(text="နောက် ▶️", callback_data=f"fav|page|{page + 1}"))
     if nav:
         buttons.append(nav)
-    buttons.append([InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg")])
-    lines.append("\n👇 ဖွင့်ချင် / ဒေါင်းချင်တဲ့ သီချင်းကို နှိပ်ရွေးပါ:")
+    buttons.append(
+        [
+            InlineKeyboardButton(text="🗑 အားလုံးဖျက်မယ်", callback_data=f"fav|clear|ask|{page}"),
+            InlineKeyboardButton(text="❌ ပိတ်မယ်", callback_data="close_msg"),
+        ]
+    )
+    lines.append("\n👇 ဖွင့်ချင်ရင် သီချင်းနာမည်နှိပ်ပါ • မကြိုက်တာဖျက်ချင်ရင် ဘေးက <b>🗑</b> ကို နှိပ်ပါ:")
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -7838,6 +7877,41 @@ async def handle_fav_cmd(message: Message):
     if message.chat.type == "private" and not await is_user_allowed(message.from_user):
         await send_force_sub_prompt(message.chat.id)
         return
+
+    parts = (message.text or "").split()
+    if len(parts) >= 2:
+        sub = parts[1].lower()
+        if sub in ("del", "delete", "rm", "remove") and len(parts) >= 3 and parts[2].isdigit():
+            ok, title_rm = remove_user_favorite_by_index(message.from_user.id, int(parts[2]))
+            if ok:
+                await message.reply(
+                    f"🗑 <b>{html.escape(title_rm[:70])}</b> ကို Playlist ထဲက ဖျက်လိုက်ပါပြီ!",
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                await message.reply("⚠️ ဖျက်မယ့် နံပါတ် မမှန်ပါ။ <code>/fav</code> မှာ နံပါတ်ပြန်ကြည့်ပါ။", parse_mode=ParseMode.HTML)
+            return
+        if sub in ("clear", "reset", "all"):
+            with users_lock:
+                cnt = len(user_favorites.get(message.from_user.id) or [])
+            if cnt == 0:
+                await message.reply("ℹ️ Playlist ထဲမှာ သိမ်းထားတဲ့ သီချင်း မရှိပါဘူး။")
+                return
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text=f"✅ အားလုံးဖျက်မယ် ({cnt} ပုဒ်)", callback_data="fav|clear|yes|0"),
+                        InlineKeyboardButton(text="❌ မဖျက်တော့ပါ", callback_data="fav|page|0"),
+                    ]
+                ]
+            )
+            await message.reply(
+                f"⚠️ ကိုယ်ပိုင် Playlist ထဲက သီချင်း <b>{cnt} ပုဒ်</b> လုံးကို ဖျက်မှာ သေချာပါသလား?",
+                reply_markup=kb,
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
     text_out, markup = render_favorites_page(message.from_user.id, 0)
     await message.reply(text_out, reply_markup=markup, parse_mode=ParseMode.HTML)
 
@@ -9702,11 +9776,51 @@ async def handle_callbacks(call: CallbackQuery):
         if sub_fav == "del" and len(parts) >= 3:
             fav_id = parts[2]
             back_p = int(parts[3]) if (len(parts) >= 4 and parts[3].isdigit()) else 0
-            remove_user_favorite(user_id, fav_id)
-            await call.answer("🗑 Playlist ထဲက ဖျက်လိုက်ပါပြီ!")
+            ok_rm, rm_title = remove_user_favorite(user_id, fav_id)
+            if ok_rm:
+                await call.answer(f"🗑 {rm_title[:32]} ကို ဖျက်ပြီးပါပြီ!")
+            else:
+                await call.answer("ℹ️ ဒီသီချင်း ဖျက်ပြီးသားဖြစ်နေပါတယ်။")
             text_out, markup = render_favorites_page(user_id, back_p)
             await safe_edit_text(text_out, chat_id, msg_id, reply_markup=markup, parse_mode=ParseMode.HTML)
             return
+
+        if sub_fav == "clear" and len(parts) >= 3:
+            step = parts[2]
+            back_p = int(parts[3]) if (len(parts) >= 4 and parts[3].isdigit()) else 0
+            if step == "ask":
+                with users_lock:
+                    cnt = len(user_favorites.get(user_id) or [])
+                if cnt == 0:
+                    await call.answer("ℹ️ Playlist ထဲမှာ ဖျက်စရာ မရှိပါဘူး။")
+                    text_out, markup = render_favorites_page(user_id, 0)
+                    await safe_edit_text(text_out, chat_id, msg_id, reply_markup=markup, parse_mode=ParseMode.HTML)
+                    return
+                await call.answer()
+                confirm_kb = InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(text=f"✅ အားလုံးဖျက်မယ် ({cnt} ပုဒ်)", callback_data=f"fav|clear|yes|{back_p}"),
+                            InlineKeyboardButton(text="🔙 မဖျက်တော့ပါ", callback_data=f"fav|page|{back_p}"),
+                        ]
+                    ]
+                )
+                await safe_edit_text(
+                    f"⚠️ <b>Playlist အားလုံး ဖျက်ရန် အတည်ပြုပါ</b>\n\n"
+                    f"သိမ်းထားတဲ့ သီချင်း <b>{cnt} ပုဒ်</b> လုံးကို ဖျက်မှာ သေချာပါသလား?",
+                    chat_id,
+                    msg_id,
+                    reply_markup=confirm_kb,
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+            if step == "yes":
+                cleared_cnt = clear_user_favorites(user_id)
+                await call.answer(f"🗑 သီချင်း {cleared_cnt} ပုဒ်လုံး ဖျက်ပြီးပါပြီ!")
+                text_out, markup = render_favorites_page(user_id, 0)
+                await safe_edit_text(text_out, chat_id, msg_id, reply_markup=markup, parse_mode=ParseMode.HTML)
+                return
 
     # Open Media Tools Menu for a Voice Note (from Voice Search result button)
     if parts[0] == "mt_menu" and len(parts) == 2:
