@@ -3609,7 +3609,7 @@ def _fuzzy_line_match(a: str, b: str) -> float:
 
 
 def _trim_part_overlap_py(part_texts: list[str]) -> list[str]:
-    """Deterministically trims fuzzy overlapping tail<->head windows across consecutive OCR batches while keeping cleaner OCR variants."""
+    """Deterministically trims fuzzy overlapping tail<->head windows across consecutive OCR batches (including 2-line vs 1-merged-line splits)."""
     if len(part_texts) <= 1:
         return part_texts
 
@@ -3628,8 +3628,7 @@ def _trim_part_overlap_py(part_texts: list[str]) -> list[str]:
             merged_blocks.append(nxt_lines_raw)
             continue
 
-        # Search largest overlap k (up to 10 lines) between tail of prev_ne and head of nxt_ne.
-        # Allow a 0-line or 1-line shift at the very tail of prev (in case of 1 stray partial fade line)
+        # Pass 1: Line-by-line k x k overlap (up to 10 lines), allowing 0 or 1 stray trailing fade line
         best_match = None  # (k, shift_prev, avg_ratio)
         max_k = min(10, len(prev_ne), len(nxt_ne))
         for k in range(max_k, 0, -1):
@@ -3655,7 +3654,6 @@ def _trim_part_overlap_py(part_texts: list[str]) -> list[str]:
 
         if best_match:
             k, shift_prev, _ = best_match
-            # Upgrade an overlapping line in prev ONLY when nxt is clearly cleaner (avoids length bias on ties)
             for offset in range(k):
                 prev_raw_pos = prev_ne_idx[len(prev_ne) - k - shift_prev + offset]
                 nxt_line = nxt_ne[offset]
@@ -3670,10 +3668,82 @@ def _trim_part_overlap_py(part_texts: list[str]) -> list[str]:
                 nxt_trimmed.pop(0)
             if nxt_trimmed:
                 merged_blocks.append(nxt_trimmed)
+            continue
+
+        # Pass 2: Split/merged line-count mismatch at boundary (e.g., 2 lines at end of Part N vs 1 merged line at start of Part N+1)
+        joined_match = None  # (a_cnt, b_cnt, ratio)
+        for a_cnt in (3, 2, 1):
+            for b_cnt in (3, 2, 1):
+                if a_cnt == b_cnt or a_cnt > len(prev_ne) or b_cnt > len(nxt_ne):
+                    continue
+                tail_joined = " ".join(prev_ne[-a_cnt:])
+                head_joined = " ".join(nxt_ne[:b_cnt])
+                r = _fuzzy_line_match(tail_joined, head_joined)
+                if r >= 0.74:
+                    if joined_match is None or (a_cnt + b_cnt, r) > (joined_match[0] + joined_match[1], joined_match[2]):
+                        joined_match = (a_cnt, b_cnt, r)
+
+        if joined_match:
+            _, b_cnt, _ = joined_match
+            cut_raw_after = nxt_ne_idx[b_cnt - 1] + 1
+            nxt_trimmed = nxt_lines_raw[cut_raw_after:]
+            while nxt_trimmed and not nxt_trimmed[0].strip():
+                nxt_trimmed.pop(0)
+            if nxt_trimmed:
+                merged_blocks.append(nxt_trimmed)
         else:
             merged_blocks.append(nxt_lines_raw)
 
     return ["\n".join(blk).strip() for blk in merged_blocks if any(ln.strip() for ln in blk)]
+
+
+def _dedupe_adjacent_ocr_ghosts_py(lyrics_text: str) -> str:
+    """Removes stray adjacent 2-line vs 1-merged-line OCR boundary ghosts while keeping genuine repeated choruses."""
+    if not lyrics_text:
+        return ""
+    raw_lines = lyrics_text.splitlines()
+    ne_indices = [i for i, ln in enumerate(raw_lines) if ln.strip()]
+    if len(ne_indices) < 3:
+        return lyrics_text
+
+    drop_raw_indices: set[int] = set()
+    pos = 0
+    while pos < len(ne_indices):
+        idx0 = ne_indices[pos]
+        if idx0 in drop_raw_indices:
+            pos += 1
+            continue
+
+        # Case A: [line0, line1] followed immediately by merged [line2]
+        if pos + 2 < len(ne_indices):
+            idx1, idx2 = ne_indices[pos + 1], ne_indices[pos + 2]
+            l0, l1, l2 = raw_lines[idx0].strip(), raw_lines[idx1].strip(), raw_lines[idx2].strip()
+            if _fuzzy_line_match(f"{l0} {l1}", l2) >= 0.76:
+                if _burmese_line_quality_score(f"{l0} {l1}") >= _burmese_line_quality_score(l2) - 2.0:
+                    drop_raw_indices.add(idx2)
+                else:
+                    drop_raw_indices.add(idx0)
+                    drop_raw_indices.add(idx1)
+                pos += 3
+                continue
+
+            # Case B: merged [line0] followed immediately by split [line1, line2]
+            if _fuzzy_line_match(l0, f"{l1} {l2}") >= 0.76:
+                if _burmese_line_quality_score(f"{l1} {l2}") >= _burmese_line_quality_score(l0) - 2.0:
+                    drop_raw_indices.add(idx0)
+                else:
+                    drop_raw_indices.add(idx1)
+                    drop_raw_indices.add(idx2)
+                pos += 3
+                continue
+
+        pos += 1
+
+    if not drop_raw_indices:
+        return lyrics_text
+
+    kept = [ln for i, ln in enumerate(raw_lines) if i not in drop_raw_indices]
+    return _clean_lyrics_text_output("\n".join(kept))
 
 
 def _ocr_lyric_frame_batch_sync(
@@ -3688,14 +3758,15 @@ def _ocr_lyric_frame_batch_sync(
         f"You are given {len(frames_b64)} sequential full-resolution frames from Part {batch_idx + 1} of {total_batches} of a Lyrics Video.\n"
         "Task: Transcribe EVERY SINGLE lyric line printed on screen in these frames, in exact chronological order from frame 1 to the last frame.\n"
         "Strict OCR rules:\n"
-        "1. Read EVERY Myanmar (Burmese) and/or English character printed on screen with extreme precision — look very closely at stylized/curved Burmese fonts, vowels, stacked consonants, and tone marks (e.g., ိ/ီ, ု/ူ, ဲ, ံ, ့, း, ွ, ြ, ျ, န vs ဆ, ပ vs မ, နု vs နဲ့, ကြိတ် vs ကြိုတ်).\n"
-        "2. Put ONE clean musical phrase per line (do NOT merge two separate clauses/lines onto a single long line even if they appear on the same slide).\n"
+        "1. Read EVERY Myanmar (Burmese) and/or English character printed on screen with extreme precision — inspect stylized/curved Burmese fonts carefully (especially န vs ခ/ဆ, နုနု vs ခုန, ဒွိဟ vs ဒို့, ဟာ vs တာ, ခံ vs ပဲ, ကြိတ် vs ကြိုတ်, and vowels ိ/ီ, ု/ူ, ဲ, ံ, ့, း, ွ, ြ, ျ).\n"
+        "2. Put ONE clean musical phrase per line (do NOT merge two separate clauses/lines onto a single long line even if they appear together on the same screen).\n"
         "3. Copy the exact words shown on screen — do NOT skip any line, do NOT paraphrase, and do NOT invent lines not shown on screen.\n"
         "4. When the exact same lyric line stays visible across consecutive frames, write it ONCE.\n"
         "5. If a line is partially faded in on one frame and complete on the next frame, output the complete line once.\n"
         "6. Ignore song title cards, singer/composer credits, channel watermarks, @handles, hashtags, links, subscribe text, and ALL ellipses (.. / ... / …).\n"
-        "7. Output ONLY the raw lyric lines seen in this part (blank line between stanzas if clear) — NO intro, NO commentary, NO markdown, NO frame numbers.\n"
-        "8. If NONE of these frames show readable song lyrics (e.g. instrumental intro/outro or normal MV with no text), output ONLY: NO_ONSCREEN_LYRICS"
+        "7. Do NOT put blank lines after every 1–2 lines; output continuous lines and use a blank line ONLY between major sections/stanzas.\n"
+        "8. Output ONLY the raw lyric lines seen in this part — NO intro, NO commentary, NO markdown, NO frame numbers.\n"
+        "9. If NONE of these frames show readable song lyrics (e.g. instrumental intro/outro or normal MV with no text), output ONLY: NO_ONSCREEN_LYRICS"
     )
     parsed, dbg = _call_gemini_generate_sync(
         prompt,
@@ -3719,7 +3790,7 @@ def _ocr_lyric_frame_batch_sync(
 
 
 def _stitch_lyric_chunks_sync(part_texts: list[str], song_hint: str = "") -> tuple[str | None, str]:
-    """Deterministically trims fuzzy boundary overlaps across consecutive OCR batches, then stitches + proofreads with cross-chorus consistency."""
+    """Deterministically trims fuzzy boundary overlaps (incl. split/merged lines), stitches with majority-vote cross-chorus unification & clean stanza grouping."""
     if not part_texts:
         return None, "no parts"
 
@@ -3734,16 +3805,17 @@ def _stitch_lyric_chunks_sync(part_texts: list[str], song_hint: str = "") -> tup
     prompt = (
         f"{hint_line}"
         "Below are chronological OCR transcripts of consecutive segments of a Lyrics Video from start to finish.\n"
-        "Task: Merge ALL parts into ONE complete, cleanly formatted, 100% faithful full-song lyrics sheet.\n"
+        "Task: Merge ALL parts into ONE complete, publication-clean, 100% faithful full-song lyrics sheet.\n"
         "Strict rules:\n"
-        "1. KEEP EVERY SINGLE VERSE, PRE-CHORUS, CHORUS, BRIDGE, AND OUTRO from Part 1 through the very last part — NEVER omit, shorten, or summarize ANY section.\n"
-        "2. BOUNDARY OVERLAP DEDUPE (EVEN WITH OCR TYPOS): If ANY 1–8 lines or an entire stanza at the end of Part N repeats at the start of Part N+1 — EVEN if 1–3 Burmese characters differ slightly from OCR drift (e.g., 'နင်ဒွိဟ' vs 'နင်ဒို့ဟန်', 'စားတံခဲ' vs 'စားတခါံ', 'ကြိတ်' vs 'ကြိုတ်', 'နုနု' vs 'နဲ့နဲ့') — keep ONLY ONE copy (the cleanest, most natural Burmese spelling). DO keep genuine repeated choruses/outros that occur naturally in the song.\n"
-        "3. CROSS-CHORUS ALIGNMENT & COMPLETENESS: Compare all repeated occurrences of the Pre-Chorus / Chorus across the whole song. "
-        "If one occurrence dropped a short phrase due to a transition frame or has a tiny OCR misread while another occurrence is cleaner/complete, restore the clean consistent line across all occurrences.\n"
-        "4. CLEAN SHORT LINE BREAKS: Format with ONE natural sung phrase per line (split any merged 2-clause long line into two clean lines).\n"
-        "5. GENTLE BURMESE/ENGLISH OCR PROOFREADING: Fix obvious stylized-font OCR glitches and invalid Myanmar Unicode combinations (like 'ါံ'), and keep natural Burmese phrase spacing. NEVER rewrite valid lines into different meanings.\n"
-        "6. Remove any remaining ellipses (.. / ... / …), hashtags, title/artist credits, watermarks, or links.\n"
-        "7. Group lyrics neatly into stanzas separated by a single blank line.\n"
+        "1. KEEP EVERY SINGLE SECTION (Verse 1, Pre-Chorus, Chorus 1, Verse 2, Chorus 2, Chorus 3, Bridge, Outro) from Part 1 through the very last part — NEVER omit, shorten, or summarize ANY section.\n"
+        "2. BOUNDARY OVERLAP DEDUPE (INCLUDING SPLIT vs MERGED LINES): If ANY 1–8 lines at the end of Part N repeat at the start of Part N+1 — EVEN if line breaks differ (e.g., 2 separate lines vs 1 merged line) or 1–3 Burmese characters differ from OCR drift — keep ONLY ONE clean copy. DO keep genuine repeated choruses that appear again later in the song.\n"
+        "3. STRICT CROSS-CHORUS MAJORITY-VOTE UNIFICATION: Compare ALL repeated occurrences of the Pre-Chorus and Chorus across the song:\n"
+        "   - Use the MAJORITY / cleanest spelling consistently across EVERY repetition (for example, if 2 occurrences have a clearer Burmese word and 1 has an OCR slip, unify all occurrences to the clean majority wording).\n"
+        "   - If ANY occurrence dropped a short phrase/line due to a frame gap while the other occurrences include it, RESTORE that missing line so every chorus repetition is complete and consistent.\n"
+        "4. PROPER STANZA GROUPING (CRITICAL — NO CHOPPY 1–2 LINE GAPS): Do NOT put blank lines after every 1 or 2 lines! Group lines into clean, full musical stanzas of 4 to 8 lines each (e.g. Verse 1 as one 6-line block, Pre-Chorus + Chorus as clean 4–8 line blocks, Verse 2 as one block, Outro as one 6–8 line block), separated by ONE blank line between stanzas.\n"
+        "5. CLEAN SHORT LINE BREAKS: Keep ONE natural sung phrase per line (never mash two separate clauses onto one long line).\n"
+        "6. CONTEXTUAL BURMESE/ENGLISH OCR PROOFREADING: Fix obvious stylized-font visual OCR glitches where a Burmese word is nonsensical or ungrammatical in context (e.g., 'နုနု' misread as 'ခုန'/'ဆုပ်', 'ဒွိဟ' misread as 'ဒို့အ', 'ဟာ' misread as 'တာ', invalid combining marks like 'ါံ'), while keeping the song's true original wording intact.\n"
+        "7. Remove any ellipses (.. / ... / …), hashtags, title/artist credits, watermarks, or links.\n"
         "8. Output ONLY the complete clean lyrics — NO intro, NO explanation, NO part headers, NO markdown.\n\n"
         f"{labeled_parts}"
     )
@@ -3757,15 +3829,14 @@ def _stitch_lyric_chunks_sync(part_texts: list[str], song_hint: str = "") -> tup
     )
     if isinstance(parsed, dict):
         merged_raw = str(parsed.get("text") or parsed.get("raw_text") or "").strip()
-        merged_clean = _clean_lyrics_text_output(merged_raw)
+        merged_clean = _dedupe_adjacent_ocr_ghosts_py(_clean_lyrics_text_output(merged_raw))
         if len(merged_clean) >= 80:
             return merged_clean, dbg
 
     if len(deduped_parts) == 1:
-        return _clean_lyrics_text_output(deduped_parts[0]), "single-part-raw"
+        return _dedupe_adjacent_ocr_ghosts_py(_clean_lyrics_text_output(deduped_parts[0])), "single-part-raw"
 
-    return _clean_lyrics_text_output("\n\n".join(deduped_parts)), "py-stitch"
-
+    return _dedupe_adjacent_ocr_ghosts_py(_clean_lyrics_text_output("\n\n".join(deduped_parts))), "py-stitch"
 
 def _extract_lyrics_from_video_frames_sync(
     url: str,
