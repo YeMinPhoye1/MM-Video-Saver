@@ -247,6 +247,8 @@ gemini_rr_index = 0
 gemini_key_cooldowns: dict[tuple[str, str], float] = {}
 gemini_key_last_errors: dict[str, str] = {}
 gemini_no_search_fps: set[str] = set()
+gemini_vertex_disabled_fps: set[str] = set()
+gemini_aistudio_ok_fps: set[str] = set()
 gemini_last_ok_model = ""
 gemini_force_warp = False
 broadcast_running = False
@@ -2396,6 +2398,7 @@ def _call_gemini_generate_sync(
     thinking_budget: int | None = None,
     timeout: int = 24,
     forced_keys: list[tuple[int, str]] | None = None,
+    max_total_sec: float = 0.0,
 ) -> tuple[dict | None, str]:
     """Calls Gemini REST API with Multi-Key Round-Robin Rotation, per-(key,model) 429 cooldowns, model fallback, and automatic WARP bypass."""
     global gemini_last_ok_model, gemini_force_warp
@@ -2435,7 +2438,8 @@ def _call_gemini_generate_sync(
 
     models = _get_active_gemini_models()
     errors: list[str] = []
-    vertex_disabled_fps: set[str] = set()
+    budget_sec = float(max_total_sec) if max_total_sec > 0 else max(float(timeout) * 2.5, 45.0)
+    deadline = time.time() + budget_sec
 
     use_warp_now = (GEMINI_USE_WARP in ("1", "true", "yes", "on")) or gemini_force_warp
     active_proxies = None
@@ -2446,7 +2450,7 @@ def _call_gemini_generate_sync(
             active_proxies = {"http": yt_proxy, "https": yt_proxy}
             via_warp = True
 
-    def _try_enable_warp() -> bool:
+    def _try_enable_warp(permanent: bool = False) -> bool:
         nonlocal active_proxies, via_warp
         global gemini_force_warp
         if via_warp or GEMINI_USE_WARP in ("0", "false", "no", "off"):
@@ -2455,12 +2459,17 @@ def _call_gemini_generate_sync(
         if yt_proxy:
             active_proxies = {"http": yt_proxy, "https": yt_proxy}
             via_warp = True
-            gemini_force_warp = True
+            if permanent:
+                gemini_force_warp = True
             return True
         return False
 
     # Model-first across all healthy keys: if Key #1 hits 429 on primary model, immediately rotate to Key #2..#N on the SAME primary model!
     for model_name in models:
+        if time.time() >= deadline:
+            errors.append("Total timeout reached")
+            break
+
         healthy_keys = [
             (slot, k) for slot, k in rotated_keys
             if forced_keys is not None or _get_key_cooldown_remaining(k, model_name) == 0
@@ -2476,15 +2485,19 @@ def _call_gemini_generate_sync(
                 healthy_keys = non_dead[:1]
 
         for slot_num, api_key in healthy_keys:
+            if time.time() >= deadline:
+                break
+
             fp = _gemini_key_fp(api_key)
             with gemini_key_lock:
                 skip_search_for_key = fp in gemini_no_search_fps
+                skip_vertex_global = (fp in gemini_vertex_disabled_fps) or (fp in gemini_aistudio_ok_fps)
             search_modes = [True, False] if (use_search and not skip_search_for_key) else [False]
-            ep_list = ["AIStudio", "Vertex"] if api_key.startswith("AQ.") else ["AIStudio"]
+            ep_list = ["AIStudio"] if (not api_key.startswith("AQ.") or skip_vertex_global) else ["AIStudio", "Vertex"]
 
             for ep_label in ep_list:
-                if ep_label == "Vertex" and fp in vertex_disabled_fps:
-                    continue
+                if time.time() >= deadline:
+                    break
 
                 url = _build_gemini_endpoint_url(ep_label, model_name, api_key)
                 key_quota_hit = False
@@ -2497,14 +2510,27 @@ def _call_gemini_generate_sync(
                     should_try_without_search = False
 
                     for pass_idx in range(3):
+                        rem_s = deadline - time.time()
+                        if rem_s <= 2.0:
+                            break
+                        req_read_to = min(float(timeout), max(5.0, rem_s))
+                        req_conn_to = min(8.0, req_read_to)
+
                         try:
-                            resp = requests.post(url, json=payload, timeout=timeout, proxies=active_proxies)
+                            resp = requests.post(
+                                url,
+                                json=payload,
+                                timeout=(req_conn_to, req_read_to),
+                                proxies=active_proxies,
+                            )
                             if resp.status_code == 200:
                                 out_text = _extract_gemini_text_from_response(resp.json())
                                 if out_text:
                                     _clear_key_cooldown(api_key, model_name)
-                                    if search_failed_here and not with_search:
-                                        with gemini_key_lock:
+                                    with gemini_key_lock:
+                                        if ep_label == "AIStudio":
+                                            gemini_aistudio_ok_fps.add(fp)
+                                        if search_failed_here and not with_search:
                                             gemini_no_search_fps.add(fp)
                                     suffix = ("+Search" if with_search else "") + ("+WARP" if via_warp else "")
                                     k_tag = f"#{slot_num} " if len(GEMINI_API_KEYS) > 1 else ""
@@ -2521,7 +2547,7 @@ def _call_gemini_generate_sync(
                             full_err_body = (resp.text or "").strip().replace("\n", " ")
                             err_body = full_err_body[:220]
 
-                            if pass_idx == 0 and _is_gemini_region_error(resp.status_code, full_err_body) and _try_enable_warp():
+                            if pass_idx == 0 and _is_gemini_region_error(resp.status_code, full_err_body) and _try_enable_warp(permanent=True):
                                 continue
 
                             # Strip thinkingConfig if model/endpoint doesn't support it
@@ -2560,10 +2586,17 @@ def _call_gemini_generate_sync(
                             if ep_label == "Vertex" and resp.status_code == 403 and (
                                 "has not been used in project" in full_err_body.lower() or "it is disabled" in full_err_body.lower()
                             ):
-                                vertex_disabled_fps.add(fp)
+                                with gemini_key_lock:
+                                    gemini_vertex_disabled_fps.add(fp)
+                            break
+                        except requests.exceptions.ReadTimeout:
+                            # ReadTimeout means Google connected fine (not region blocked); do NOT lock WARP!
+                            errors.append(f"[K#{slot_num}:{ep_label}:{model_name}] ReadTimeout ({int(req_read_to)}s)")
+                            if ep_label == "AIStudio":
+                                skip_vertex_after_aistudio = True
                             break
                         except Exception as e:
-                            if pass_idx == 0 and _try_enable_warp():
+                            if pass_idx == 0 and _try_enable_warp(permanent=False):
                                 continue
                             errors.append(f"[K#{slot_num}:{ep_label}:{model_name}] {str(e)[:120]}")
                             break
@@ -8576,6 +8609,8 @@ async def handle_setgemini_cmd(message: Message):
         gemini_key_cooldowns.clear()
         gemini_key_last_errors.clear()
         gemini_no_search_fps.clear()
+        gemini_vertex_disabled_fps.clear()
+        gemini_aistudio_ok_fps.clear()
         keys_snap = list(GEMINI_API_KEYS)
 
     gemini_last_ok_model = ""
@@ -8698,7 +8733,7 @@ async def handle_listgemini_cmd(message: Message):
 
 @dp.message(Command("delgemini"))
 async def handle_delgemini_cmd(message: Message):
-    global gemini_last_ok_model
+    global gemini_last_ok_model, gemini_force_warp
     if not message.from_user or message.from_user.id not in OWNER_IDS:
         return
 
@@ -8718,7 +8753,10 @@ async def handle_delgemini_cmd(message: Message):
             gemini_key_cooldowns.clear()
             gemini_key_last_errors.clear()
             gemini_no_search_fps.clear()
+            gemini_vertex_disabled_fps.clear()
+            gemini_aistudio_ok_fps.clear()
             cnt = len(GEMINI_API_KEYS)
+        gemini_force_warp = False
         await message.reply(f"✅ Key <b>{cnt} ခု</b> လုံးရဲ့ Cooldown ကို ရှင်းလင်းပြီး Ready ပြန်လုပ်လိုက်ပါပြီ!", parse_mode=ParseMode.HTML)
         return
 
@@ -8799,32 +8837,48 @@ async def handle_aicheck_cmd(message: Message):
     check_all = len(cmd_parts) > 1 and cmd_parts[1].lower() in ("all", "keys", "pool")
 
     if check_all:
-        status_msg = await message.reply(f"🧪 Gemini Key <b>{len(keys_snap)} ခု</b> လုံးကို တစ်ခုချင်း စမ်းသပ်စစ်ဆေးနေပါတယ်...", parse_mode=ParseMode.HTML)
+        status_msg = await message.reply(f"🧪 Gemini Key <b>{len(keys_snap)} ခု</b> လုံးကို တစ်ပြိုင်နက် စမ်းသပ်စစ်ဆေးနေပါတယ်...", parse_mode=ParseMode.HTML)
+
+        def _test_single_key(idx: int, k: str):
+            t0 = time.time()
+            p_res, dbg_s = _call_gemini_generate_sync(
+                'Reply ONLY JSON: {"ok": true}',
+                use_search=False,
+                max_tokens=64,
+                thinking_budget=0,
+                timeout=12,
+                forced_keys=[(idx, k)],
+                max_total_sec=24.0,
+            )
+            ms_k = int((time.time() - t0) * 1000)
+            return (idx, _mask_gemini_key(k), bool(p_res), dbg_s, ms_k)
 
         def _test_all_keys_sync():
-            rows = []
-            for idx, k in enumerate(keys_snap, start=1):
-                t0 = time.time()
-                p_res, dbg_s = _call_gemini_generate_sync(
-                    'Reply ONLY JSON: {"ok": true}',
-                    use_search=False,
-                    timeout=18,
-                    forced_keys=[(idx, k)],
-                )
-                ms_k = int((time.time() - t0) * 1000)
-                rows.append((idx, _mask_gemini_key(k), bool(p_res), dbg_s, ms_k))
+            workers = max(1, min(6, len(keys_snap)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(_test_single_key, idx, k) for idx, k in enumerate(keys_snap, start=1)]
+                rows = []
+                for idx, fut in enumerate(futs, start=1):
+                    try:
+                        rows.append(fut.result(timeout=32))
+                    except Exception as e:
+                        rows.append((idx, _mask_gemini_key(keys_snap[idx - 1]), False, str(e)[:110], 0))
+            rows.sort(key=lambda r: r[0])
             return rows
 
-        test_rows = await asyncio.to_thread(_test_all_keys_sync)
-        ok_cnt = sum(1 for r in test_rows if r[2])
-        out_lines = [f"🧪 <b>Multi-Key Health Check ({ok_cnt}/{len(test_rows)} OK)</b>\n"]
-        for idx, masked, is_ok, dbg_s, ms_k in test_rows:
-            if is_ok:
-                out_lines.append(f"✅ <b>#{idx}</b> <code>{html.escape(masked)}</code> — {ms_k}ms • <code>{html.escape(dbg_s[:70])}</code>")
-            else:
-                out_lines.append(f"❌ <b>#{idx}</b> <code>{html.escape(masked)}</code> — <code>{html.escape(dbg_s[:110])}</code>")
-        out_lines.append("\n👉 မကောင်းတဲ့ Key ရှိရင် <code>/delgemini နံပါတ်</code> နဲ့ ဖျက်နိုင်ပါတယ်။")
-        await safe_edit_text("\n".join(out_lines), message.chat.id, status_msg.message_id, parse_mode=ParseMode.HTML)
+        async def _run_all_task():
+            test_rows = await asyncio.to_thread(_test_all_keys_sync)
+            ok_cnt = sum(1 for r in test_rows if r[2])
+            out_lines = [f"🧪 <b>Multi-Key Health Check ({ok_cnt}/{len(test_rows)} OK)</b>\n"]
+            for idx, masked, is_ok, dbg_s, ms_k in test_rows:
+                if is_ok:
+                    out_lines.append(f"✅ <b>#{idx}</b> <code>{html.escape(masked)}</code> — {ms_k}ms • <code>{html.escape(dbg_s[:70])}</code>")
+                else:
+                    out_lines.append(f"❌ <b>#{idx}</b> <code>{html.escape(masked)}</code> — <code>{html.escape(dbg_s[:110])}</code>")
+            out_lines.append("\n👉 မကောင်းတဲ့ Key ရှိရင် <code>/delgemini နံပါတ်</code> နဲ့ ဖျက်နိုင်ပါတယ်။")
+            await safe_edit_text("\n".join(out_lines), message.chat.id, status_msg.message_id, parse_mode=ParseMode.HTML)
+
+        asyncio.create_task(_run_all_task())
         return
 
     status_msg = await message.reply("🧪 Gemini AI ချိတ်ဆက်မှုကို စမ်းသပ်စစ်ဆေးနေပါတယ်...")
@@ -8834,52 +8888,58 @@ async def handle_aicheck_cmd(message: Message):
         parsed, dbg = _call_gemini_generate_sync(
             'Identify the Myanmar song and singer for lyric "ငါကမင်းရဲ့ ဘဝမှာ အစားထိုး ခဏပါပဲ". '
             'Return ONLY JSON: {"found": true, "title": "...", "artist": "..."}',
-            use_search=True,
-            timeout=22,
+            use_search=False,
+            max_tokens=256,
+            thinking_budget=0,
+            timeout=15,
+            max_total_sec=35.0,
         )
         ms = int((time.time() - t0) * 1000)
         return parsed, dbg, ms
 
-    parsed, dbg, ms = await asyncio.to_thread(_test_ai_sync)
-    if parsed:
-        sample = json.dumps(parsed, ensure_ascii=False)[:220]
-        await safe_edit_text(
-            f"✅ <b>Gemini AI ချိတ်ဆက်မှု အောင်မြင်ပါတယ်!</b>\n\n"
-            f"• Key Pool: <code>{html.escape(get_gemini_key_kind())}</code>\n"
-            f"• Result: <code>{html.escape(dbg)}</code>\n"
-            f"• Region Bypass (WARP): <code>{html.escape(GEMINI_USE_WARP)} (active={gemini_force_warp})</code>\n"
-            f"• Latency: <b>{ms} ms</b>\n"
-            f"• Test Output: <code>{html.escape(sample)}</code>\n\n"
-            f"💡 Key အားလုံးစစ်ရန် <code>/aicheck all</code> | စာရင်းကြည့်ရန် <code>/listgemini</code>",
-            message.chat.id,
-            status_msg.message_id,
-            parse_mode=ParseMode.HTML,
-        )
-    else:
-        extra_tip = ""
-        m_proj = re.search(r"project\s+(\d+)", dbg)
-        if m_proj and ("disabled" in dbg.lower() or "has not been used" in dbg.lower()):
-            proj_num = m_proj.group(1)
-            extra_tip = (
-                f"\n\n🔧 <b>ဖြေရှင်းနည်း ၁ (လက်ရှိ AQ. Key ဖွင့်ရန်):</b>\n"
-                f"https://console.cloud.google.com/apis/library/aiplatform.googleapis.com?project={proj_num} ကို ဖွင့်ပြီး <b>Enable</b> နှိပ်ပါ။\n\n"
-                f"🔧 <b>ဖြေရှင်းနည်း ၂ (Free Multi-Key Rotation):</b>\n"
-                f"https://aistudio.google.com/apikey မှာ <code>AIza...</code> Key တွေထုတ်ပြီး <code>/addgemini AIza...</code> နဲ့ ထပ်တိုးထည့်လိုက်ပါ။"
+    async def _run_single_task():
+        parsed, dbg, ms = await asyncio.to_thread(_test_ai_sync)
+        if parsed:
+            sample = json.dumps(parsed, ensure_ascii=False)[:220]
+            await safe_edit_text(
+                f"✅ <b>Gemini AI ချိတ်ဆက်မှု အောင်မြင်ပါတယ်!</b>\n\n"
+                f"• Key Pool: <code>{html.escape(get_gemini_key_kind())}</code>\n"
+                f"• Result: <code>{html.escape(dbg)}</code>\n"
+                f"• Region Bypass (WARP): <code>{html.escape(GEMINI_USE_WARP)} (active={gemini_force_warp})</code>\n"
+                f"• Latency: <b>{ms} ms</b>\n"
+                f"• Test Output: <code>{html.escape(sample)}</code>\n\n"
+                f"💡 Key အားလုံးစစ်ရန် <code>/aicheck all</code> | စာရင်းကြည့်ရန် <code>/listgemini</code>",
+                message.chat.id,
+                status_msg.message_id,
+                parse_mode=ParseMode.HTML,
             )
         else:
-            extra_tip = (
-                "\n\n💡 Free Key အသစ်ထပ်တိုးရန်: <code>/addgemini AIza...</code> | Key စာရင်းကြည့်ရန်: <code>/listgemini</code>"
+            extra_tip = ""
+            m_proj = re.search(r"project\s+(\d+)", dbg)
+            if m_proj and ("disabled" in dbg.lower() or "has not been used" in dbg.lower()):
+                proj_num = m_proj.group(1)
+                extra_tip = (
+                    f"\n\n🔧 <b>ဖြေရှင်းနည်း ၁ (လက်ရှိ AQ. Key ဖွင့်ရန်):</b>\n"
+                    f"https://console.cloud.google.com/apis/library/aiplatform.googleapis.com?project={proj_num} ကို ဖွင့်ပြီး <b>Enable</b> နှိပ်ပါ။\n\n"
+                    f"🔧 <b>ဖြေရှင်းနည်း ၂ (Free Multi-Key Rotation):</b>\n"
+                    f"https://aistudio.google.com/apikey မှာ <code>AIza...</code> Key တွေထုတ်ပြီး <code>/addgemini AIza...</code> နဲ့ ထပ်တိုးထည့်လိုက်ပါ။"
+                )
+            else:
+                extra_tip = (
+                    "\n\n💡 Free Key အသစ်ထပ်တိုးရန်: <code>/addgemini AIza...</code> | Key စာရင်းကြည့်ရန်: <code>/listgemini</code>"
+                )
+
+            await safe_edit_text(
+                f"❌ <b>Gemini AI ချိတ်ဆက်မှု မအောင်မြင်ပါ</b>\n\n"
+                f"• Key Pool: <code>{html.escape(get_gemini_key_kind())}</code>\n"
+                f"• Error: <code>{html.escape(dbg[:360])}</code>{extra_tip}",
+                message.chat.id,
+                status_msg.message_id,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
             )
 
-        await safe_edit_text(
-            f"❌ <b>Gemini AI ချိတ်ဆက်မှု မအောင်မြင်ပါ</b>\n\n"
-            f"• Key Pool: <code>{html.escape(get_gemini_key_kind())}</code>\n"
-            f"• Error: <code>{html.escape(dbg[:360])}</code>{extra_tip}",
-            message.chat.id,
-            status_msg.message_id,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-        )
+    asyncio.create_task(_run_single_task())
 
 @dp.message(Command("stats"))
 async def send_stats(message: Message):
