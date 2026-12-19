@@ -4,6 +4,7 @@ import ctypes
 from datetime import datetime, timedelta, timezone
 import gc
 import hashlib
+import hmac
 import html
 import importlib.util
 import json
@@ -40,8 +41,10 @@ from aiogram.types import (
     InputMediaPhoto,
     InputTextMessageContent,
     LinkPreviewOptions,
+    MenuButtonWebApp,
     Message,
     ReplyParameters,
+    WebAppInfo,
 )
 import requests
 import yt_dlp
@@ -121,6 +124,11 @@ GRAMADS_ENABLED = os.getenv("GRAMADS_ENABLED", "1").strip().lower() not in ("0",
 
 # Lyric Card Branding Footer
 LYRIC_CARD_CHANNEL_TEXT = os.getenv("LYRIC_CARD_CHANNEL", CHANNEL_URL.replace("https://", "").replace("http://", "")).strip() or "t.me/MelodyScript"
+
+# Telegram Mini App (All-in-One VPS + Cloudflare Tunnel)
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://mmvideosaver.online").strip().rstrip("/")
+WEBAPP_HOST = os.getenv("WEBAPP_HOST", "127.0.0.1").strip()
+WEBAPP_PORT = int(os.getenv("WEBAPP_PORT", os.getenv("PORT", "8080")))
 # ==============================================================================
 
 try:
@@ -2167,10 +2175,10 @@ def get_gemini_key_kind(key: str | None = None) -> str:
 
 def _get_active_gemini_models() -> list[str]:
     default_models = [
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash-lite",
         "gemini-3.8-flash",
         "gemini-3.6-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3-flash-preview",
     ]
     models: list[str] = []
     if GEMINI_MODEL:
@@ -2551,7 +2559,7 @@ def _call_gemini_generate_sync(
                                 continue
 
                             # Strip thinkingConfig if model/endpoint doesn't support it
-                            if use_think_cfg and resp.status_code == 400 and "thinking" in full_err_body.lower():
+                            if use_think_cfg and resp.status_code == 400 and ("thinking" in full_err_body.lower() or "invalid argument" in full_err_body.lower() or "invalid_argument" in full_err_body.lower()):
                                 use_think_cfg = False
                                 payload = _build_payload(with_search, use_thinking_cfg=False, model_name_cur=model_name)
                                 continue
@@ -7244,15 +7252,14 @@ async def send_force_sub_prompt(chat_id: int):
 
 
 def build_share_markup() -> InlineKeyboardMarkup | None:
-    if not BOT_USERNAME:
-        return None
-    share_text = quote("TikTok, YouTube, FB, IG, Pinterest ဗီဒီယိုနဲ့ သီချင်းတွေကို 2GB အထိ Free ဒေါင်းလို့ရတဲ့ Bot လေး 🔥")
-    share_url = f"https://t.me/share/url?url=https://t.me/{BOT_USERNAME}&text={share_text}"
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="📤 သူငယ်ချင်းများကို မျှဝေရန်", url=share_url)],
-        ]
-    )
+    rows = []
+    if WEBAPP_URL.startswith("https://"):
+        rows.append([InlineKeyboardButton(text="Open App · MM Video Saver", web_app=WebAppInfo(url=WEBAPP_URL))])
+    if BOT_USERNAME:
+        share_text = quote("TikTok, YouTube, FB, IG, Pinterest ဗီဒီယိုနဲ့ သီချင်းတွေကို 2GB အထိ Free ဒေါင်းလို့ရတဲ့ Bot လေး 🔥")
+        share_url = f"https://t.me/share/url?url=https://t.me/{BOT_USERNAME}&text={share_text}"
+        rows.append([InlineKeyboardButton(text="📤 သူငယ်ချင်းများကို မျှဝေရန်", url=share_url)])
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
 def build_main_menu(link_id: str, has_playlist: bool = False) -> InlineKeyboardMarkup:
@@ -11300,13 +11307,437 @@ async def setup_bot_commands():
                 await bot.set_my_commands(owner_cmds, scope=BotCommandScopeChat(chat_id=owner_id))
             except Exception:
                 pass
+        if WEBAPP_URL.startswith("https://"):
+            try:
+                await bot.set_chat_menu_button(
+                    menu_button=MenuButtonWebApp(text="App", web_app=WebAppInfo(url=WEBAPP_URL))
+                )
+                print(f"✅ Telegram Mini App Menu Button ချိတ်ဆက်ပြီးပါပြီ: {WEBAPP_URL}")
+            except Exception as me:
+                print(f"[set_chat_menu_button Skip]: {me}")
         print("✅ Bot Menu Commands (start, search, help, myid) ချိတ်ဆက်ပြီးပါပြီ")
     except Exception as e:
         print(f"[set_my_commands Error]: {e}")
 
 
+# ================= Telegram Mini App Backend API (All-in-One) =================
+class _WebAppUserProxy:
+    def __init__(self, u: dict):
+        self.id = int(u.get("id") or 0)
+        self.username = str(u.get("username") or "")
+        self.first_name = str(u.get("first_name") or "User")
+        self.last_name = str(u.get("last_name") or "")
+
+
+def verify_telegram_init_data(init_data: str, max_age_sec: int = 86400) -> dict | None:
+    """Cryptographically verifies Telegram WebApp initData using BOT_TOKEN HMAC-SHA256."""
+    if not init_data or not BOT_TOKEN:
+        return None
+    try:
+        pairs = parse_qsl(init_data, keep_blank_values=True)
+        data_map = dict(pairs)
+        received_hash = data_map.pop("hash", "")
+        if not received_hash:
+            return None
+        auth_date = int(data_map.get("auth_date") or 0)
+        if auth_date <= 0 or (time.time() - auth_date) > max_age_sec:
+            return None
+        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(data_map.items()))
+        secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
+        calc_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calc_hash, received_hash):
+            return None
+        user_raw = data_map.get("user")
+        if not user_raw:
+            return None
+        user_obj = json.loads(user_raw)
+        if not isinstance(user_obj, dict) or not user_obj.get("id"):
+            return None
+        return user_obj
+    except Exception:
+        return None
+
+
+def _detect_platform_name(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    if any(host == d or host.endswith("." + d) for d in ("youtube.com", "youtu.be", "youtube-nocookie.com")):
+        return "YouTube"
+    if host == "tiktok.com" or host.endswith(".tiktok.com"):
+        return "TikTok"
+    if any(host == d or host.endswith("." + d) for d in ("open.spotify.com", "spotify.com", "spotify.link", "spoti.fi")):
+        return "Spotify"
+    if "instagram.com" in host:
+        return "Instagram"
+    if any(d in host for d in ("facebook.com", "fb.watch", "fb.com")):
+        return "Facebook"
+    if any(d in host for d in ("x.com", "twitter.com")):
+        return "X / Twitter"
+    if any(d in host for d in ("pinterest.com", "pin.it")):
+        return "Pinterest"
+    return host.replace("www.", "")[:24] or "Media"
+
+
+def _yt_thumb_from_url(url: str) -> str:
+    vid = extract_youtube_id(url) if is_youtube_url(url) else None
+    return f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg" if vid else ""
+
+
+def _inspect_url_fast_sync(url: str) -> dict:
+    platform = _detect_platform_name(url)
+    is_yt = is_youtube_url(url)
+    res = {
+        "ok": True,
+        "url": url,
+        "platform": platform,
+        "is_youtube": is_yt,
+        "title": "",
+        "author": "",
+        "duration": "",
+        "thumb": "",
+    }
+    if is_yt:
+        vid = extract_youtube_id(url)
+        if vid:
+            res["thumb"] = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+        try:
+            r = requests.get(
+                "https://www.youtube.com/oembed",
+                params={"url": url, "format": "json"},
+                headers=BROWSER_HEADERS,
+                timeout=6,
+            )
+            if r.status_code == 200:
+                oe = r.json()
+                res["title"] = (oe.get("title") or "").strip()[:120]
+                res["author"] = (oe.get("author_name") or "").strip()[:60]
+                if oe.get("thumbnail_url") and not res["thumb"]:
+                    res["thumb"] = oe["thumbnail_url"]
+        except Exception:
+            pass
+    elif is_spotify_url(url):
+        try:
+            r = requests.get(
+                "https://open.spotify.com/oembed",
+                params={"url": url},
+                headers=BROWSER_HEADERS,
+                timeout=6,
+            )
+            if r.status_code == 200:
+                oe = r.json()
+                res["title"] = (oe.get("title") or "").strip()[:120]
+                res["thumb"] = (oe.get("thumbnail_url") or "").strip()
+        except Exception:
+            pass
+    if not res["title"]:
+        res["title"] = f"{platform} Link"
+    return res
+
+
+async def _authenticate_webapp_request(request: web.Request, require_sub: bool = True):
+    init_data = request.headers.get("X-Telegram-Init-Data", "").strip()
+    user_dict = verify_telegram_init_data(init_data)
+    if not user_dict:
+        return None, web.json_response({"ok": False, "error": "Telegram App အတွင်းမှသာ ဝင်သုံးနိုင်ပါသည်"}, status=401)
+    proxy_user = _WebAppUserProxy(user_dict)
+    if is_user_banned(proxy_user.id):
+        return None, web.json_response({"ok": False, "error": "သင့်အကောင့်ကို အသုံးပြုခွင့် ပိတ်ထားပါတယ်"}, status=403)
+    if require_sub:
+        allowed = await is_user_allowed(proxy_user)
+        if not allowed:
+            return None, web.json_response(
+                {"ok": False, "code": "NOT_SUBSCRIBED", "channel_url": CHANNEL_URL, "error": "Channel Join ရန် လိုအပ်ပါသည်"},
+                status=403,
+            )
+    return proxy_user, None
+
+
 async def handle_root(request: web.Request) -> web.Response:
-    return web.Response(text=f"Bot is running! (VPS Pro • Search + Cache | {webhook_status_msg})")
+    for candidate in ("webapp/index.html", "index.html"):
+        if os.path.exists(candidate):
+            try:
+                with open(candidate, "r", encoding="utf-8") as f:
+                    body = f.read()
+                return web.Response(
+                    text=body,
+                    content_type="text/html",
+                    charset="utf-8",
+                    headers={"Cache-Control": "no-cache, max-age=0"},
+                )
+            except Exception as e:
+                print(f"[WebApp Static Read Error]: {e}")
+    return web.Response(text=f"MM Video Saver is running! ({webhook_status_msg})")
+
+
+async def handle_health(request: web.Request) -> web.Response:
+    return web.json_response(
+        {
+            "ok": True,
+            "bot": BOT_USERNAME,
+            "workers": MAX_WORKERS,
+            "webapp": WEBAPP_URL,
+        }
+    )
+
+
+async def handle_api_me(request: web.Request) -> web.Response:
+    user, err = await _authenticate_webapp_request(request, require_sub=True)
+    if err:
+        return err
+    with users_lock:
+        prof = user_profiles.get(user.id) or {}
+        fav_cnt = len(user_favorites.get(user.id) or [])
+    invite_link = f"https://t.me/{BOT_USERNAME}?start=ref_{user.id}" if BOT_USERNAME else ""
+    return web.json_response(
+        {
+            "ok": True,
+            "user_id": user.id,
+            "first_name": user.first_name,
+            "username": user.username,
+            "downloads": int(prof.get("downloads") or 0),
+            "referrals": int(prof.get("referrals") or 0),
+            "fav_count": fav_cnt,
+            "is_owner": user.id in OWNER_IDS,
+            "bot_username": BOT_USERNAME,
+            "channel_url": CHANNEL_URL,
+            "channel_footer": LYRIC_CARD_CHANNEL_TEXT,
+            "invite_link": invite_link,
+        }
+    )
+
+
+async def handle_api_inspect(request: web.Request) -> web.Response:
+    user, err = await _authenticate_webapp_request(request, require_sub=True)
+    if err:
+        return err
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+    raw_url = extract_first_url(str(payload.get("url") or ""))
+    if not raw_url:
+        return web.json_response({"ok": False, "error": "Link ပုံစံ မမှန်ပါ"}, status=400)
+
+    if is_tiktok_url(raw_url):
+        tk = await fetch_tikwm_data(raw_url)
+        if tk:
+            return web.json_response(
+                {
+                    "ok": True,
+                    "url": raw_url,
+                    "platform": "TikTok",
+                    "is_youtube": False,
+                    "title": (tk.get("title") or "TikTok Media").strip()[:120],
+                    "author": ((tk.get("author") or {}).get("nickname") or "TikTok").strip()[:60],
+                    "duration": format_duration_str(tk.get("duration")),
+                    "thumb": _normalize_tikwm_url(tk.get("cover")) or "",
+                }
+            )
+
+    res = await asyncio.to_thread(_inspect_url_fast_sync, raw_url)
+    return web.json_response(res)
+
+
+async def handle_api_download(request: web.Request) -> web.Response:
+    user, err = await _authenticate_webapp_request(request, require_sub=True)
+    if err:
+        return err
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+
+    raw_url = extract_first_url(str(payload.get("url") or ""))
+    mode = str(payload.get("mode") or "video").strip().lower()
+    quality = str(payload.get("quality") or "720").strip().lower()
+    title_hint = str(payload.get("title") or "").strip()[:100]
+
+    if not raw_url:
+        return web.json_response({"ok": False, "error": "Link မမှန်ပါ"}, status=400)
+    if mode not in ("video", "mp3", "photo", "lyrics", "summary"):
+        return web.json_response({"ok": False, "error": "Format မမှန်ပါ"}, status=400)
+
+    allowed_dl, used_today, lim_val = check_daily_limit(user.id)
+    if not allowed_dl:
+        return web.json_response(
+            {"ok": False, "error": f"ယနေ့အတွက် အသုံးပြုခွင့် ({used_today}/{lim_val}) ပြည့်သွားပါပြီ"},
+            status=429,
+        )
+
+    chat_id = user.id
+
+    # If Spotify track link sent directly from Mini App, resolve to YouTube first
+    target_url = raw_url
+    if is_spotify_url(raw_url):
+        sp = await asyncio.to_thread(_resolve_spotify_sync, raw_url)
+        yt_list = (sp or {}).get("yt_results") or []
+        if not yt_list:
+            return web.json_response({"ok": False, "error": "Spotify သီချင်းကို ရှာမတွေ့ပါ"}, status=404)
+        target_url = yt_list[0]["url"]
+        if not title_hint and sp.get("title"):
+            title_hint = f"{sp.get('artist', '')} - {sp['title']}".strip(" -")
+
+    link_id = store_user_link(target_url, title=title_hint or None)
+
+    if mode == "photo":
+        sm = await bot.send_message(chat_id, "⏳ App မှ ပို့လိုက်တဲ့ ပုံကို ဒေါင်းနေပါတယ်...")
+        asyncio.create_task(download_and_send_photos(chat_id, user.id, sm.message_id, target_url))
+        return web.json_response({"ok": True, "message": "ပုံကို Bot Chat ထဲသို့ ပို့နေပါပြီ"})
+
+    if mode == "lyrics":
+        sm = await bot.send_message(chat_id, "📜 သီချင်းစာသားကို ရှာဖွေထုတ်ယူနေပါတယ်...")
+        asyncio.create_task(handle_get_lyrics_by_url(chat_id, user.id, sm.message_id, target_url, link_id=link_id, title_hint=title_hint))
+        return web.json_response({"ok": True, "message": "သီချင်းစာသားကို Chat ထဲသို့ ပို့နေပါပြီ"})
+
+    if mode == "summary":
+        if not is_youtube_url(target_url):
+            return web.json_response({"ok": False, "error": "YouTube ဗီဒီယိုများသာ အနှစ်ချုပ်နိုင်ပါတယ်"}, status=400)
+        sm = await bot.send_message(chat_id, "🧠 YouTube ဗီဒီယိုကို မြန်မာလို အနှစ်ချုပ်နေပါတယ်...")
+        asyncio.create_task(handle_youtube_summary(chat_id, user.id, sm.message_id, target_url, link_id=link_id))
+        return web.json_response({"ok": True, "message": "အနှစ်ချုပ်ကို Chat ထဲသို့ ပို့နေပါပြီ"})
+
+    if user.id not in OWNER_IDS and user.id in active_user_jobs:
+        return web.json_response({"ok": False, "error": "အရင်ဖိုင် ဒေါင်းနေဆဲမို့ ခဏစောင့်ပေးပါ"}, status=429)
+
+    active_user_jobs.add(user.id)
+    label = format_media_label(mode, quality)
+    try:
+        sm = await bot.send_message(chat_id, f"⏳ {label} ကို App မှတဆင့် စတင်ဒေါင်းနေပါတယ်...")
+    except Exception:
+        active_user_jobs.discard(user.id)
+        return web.json_response({"ok": False, "error": "Bot Chat ကို /start အရင်နှိပ်ထားပေးပါ"}, status=400)
+
+    asyncio.create_task(
+        process_media_request(chat_id, user.id, user.username, sm.message_id, target_url, mode, quality, link_id)
+    )
+    return web.json_response({"ok": True, "message": f"{label} ကို Bot Chat ထဲမှာ ဒေါင်းနေပါပြီ"})
+
+
+async def handle_api_search(request: web.Request) -> web.Response:
+    user, err = await _authenticate_webapp_request(request, require_sub=True)
+    if err:
+        return err
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+
+    q = str(payload.get("query") or "").strip()[:160]
+    s_type = str(payload.get("type") or "youtube").strip().lower()
+    if len(q) < 2:
+        return web.json_response({"ok": False, "error": "အနည်းဆုံး စာလုံး ၂ လုံး ရိုက်ပါ"}, status=400)
+
+    items_out = []
+    identified = None
+
+    async with extract_semaphore:
+        if s_type == "artist":
+            art = await asyncio.to_thread(_search_artist_songs_sync, q, 16)
+            raw_items = (art or {}).get("entries") or []
+        elif s_type == "lyrics":
+            res_lyr = await asyncio.to_thread(_identify_song_from_lyrics_sync, q)
+            raw_items = (res_lyr or {}).get("yt_results") or []
+            if res_lyr and (res_lyr.get("title") or res_lyr.get("artist")):
+                identified = {"title": res_lyr.get("title") or "", "artist": res_lyr.get("artist") or ""}
+        else:
+            raw_items = await asyncio.to_thread(_search_youtube_sync, q, 8)
+
+    for it in raw_items:
+        u = it.get("url") or ""
+        if not u:
+            continue
+        items_out.append(
+            {
+                "url": u,
+                "title": it.get("title") or "Untitled",
+                "channel": it.get("channel") or "",
+                "duration": it.get("duration") or "",
+                "thumb": _yt_thumb_from_url(u),
+            }
+        )
+
+    return web.json_response({"ok": True, "items": items_out, "identified": identified})
+
+
+async def handle_api_favorites_list(request: web.Request) -> web.Response:
+    user, err = await _authenticate_webapp_request(request, require_sub=True)
+    if err:
+        return err
+    with users_lock:
+        raw_list = list(user_favorites.get(user.id) or [])
+    items = []
+    for it in raw_list:
+        u = it.get("url") or ""
+        items.append(
+            {
+                "id": it.get("id") or "",
+                "url": u,
+                "title": it.get("title") or "Saved Track",
+                "thumb": _yt_thumb_from_url(u),
+            }
+        )
+    return web.json_response({"ok": True, "items": items})
+
+
+async def handle_api_favorites_add(request: web.Request) -> web.Response:
+    user, err = await _authenticate_webapp_request(request, require_sub=True)
+    if err:
+        return err
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+    raw_url = extract_first_url(str(payload.get("url") or ""))
+    title = str(payload.get("title") or "").strip()[:100]
+    if not raw_url:
+        return web.json_response({"ok": False, "error": "Link မမှန်ပါ"}, status=400)
+    added, total = add_user_favorite(user.id, raw_url, title=title)
+    return web.json_response({"ok": True, "added": added, "total": total})
+
+
+async def handle_api_favorites_remove(request: web.Request) -> web.Response:
+    user, err = await _authenticate_webapp_request(request, require_sub=True)
+    if err:
+        return err
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+    fav_id = str(payload.get("id") or "").strip()
+    if not fav_id:
+        return web.json_response({"ok": False, "error": "Invalid ID"}, status=400)
+    ok, _ = remove_user_favorite(user.id, fav_id)
+    return web.json_response({"ok": ok})
+
+
+async def handle_api_lyric_card(request: web.Request) -> web.Response:
+    user, err = await _authenticate_webapp_request(request, require_sub=True)
+    if err:
+        return err
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+    title = str(payload.get("title") or "Lyrics").strip()[:90]
+    artist = str(payload.get("artist") or "").strip()[:70]
+    lyrics = str(payload.get("lyrics") or "").strip()[:4500]
+    if len(lyrics) < 15:
+        return web.json_response({"ok": False, "error": "သီချင်းစာသား အနည်းဆုံး ၁၅ လုံး ထည့်ပါ"}, status=400)
+    asyncio.create_task(handle_generate_lyric_card(user.id, user.id, title, artist, lyrics))
+    return web.json_response({"ok": True, "message": "Lyric Card ကို Bot Chat ထဲ ပို့နေပါပြီ"})
+
+
+def register_webapp_routes(app: web.Application):
+    app.router.add_get("/", handle_root)
+    app.router.add_get("/app", handle_root)
+    app.router.add_get("/health", handle_health)
+    app.router.add_post("/api/me", handle_api_me)
+    app.router.add_post("/api/inspect", handle_api_inspect)
+    app.router.add_post("/api/download", handle_api_download)
+    app.router.add_post("/api/search", handle_api_search)
+    app.router.add_post("/api/favorites/list", handle_api_favorites_list)
+    app.router.add_post("/api/favorites/add", handle_api_favorites_add)
+    app.router.add_post("/api/favorites/remove", handle_api_favorites_remove)
+    app.router.add_post("/api/lyric-card", handle_api_lyric_card)
 
 
 async def handle_fixwebhook(request: web.Request) -> web.Response:
@@ -11339,13 +11770,26 @@ async def on_shutdown(app: web.Application):
 
 async def run_local_polling():
     global webhook_status_msg
-    webhook_status_msg = "💻 Local Async Polling"
+    webhook_status_msg = "💻 Local Async Polling + Mini App"
     await init_runtime()
     await bot.delete_webhook(drop_pending_updates=True)
+
+    # Start embedded Mini App + API HTTP server on localhost (for Cloudflare Tunnel)
+    web_app = web.Application()
+    register_webapp_routes(web_app)
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, WEBAPP_HOST, WEBAPP_PORT)
+    await site.start()
+    print(f"🌐 Mini App Server Ready: http://{WEBAPP_HOST}:{WEBAPP_PORT} -> {WEBAPP_URL}")
     print("💻 Local Async Polling Mode စတင်နေပါပြီ...")
     try:
         await dp.start_polling(bot)
     finally:
+        try:
+            await runner.cleanup()
+        except Exception:
+            pass
         if warp_proc and warp_proc.poll() is None:
             warp_proc.terminate()
         await bot.session.close()
@@ -11355,12 +11799,12 @@ if __name__ == "__main__":
     port = int(os.getenv("PORT", 8080))
     if RENDER_URL:
         app = web.Application()
-        app.router.add_get("/", handle_root)
+        register_webapp_routes(app)
         app.router.add_get("/fixwebhook", handle_fixwebhook)
         app.router.add_post(WEBHOOK_PATH, handle_webhook)
         app.on_startup.append(on_startup)
         app.on_shutdown.append(on_shutdown)
-        print(f"🚀 Async Webhook Server စတင်နေပါပြီ (Port {port})...")
+        print(f"🚀 Async Webhook + Mini App Server စတင်နေပါပြီ (Port {port})...")
         web.run_app(app, host="0.0.0.0", port=port, print=None)
     else:
         asyncio.run(run_local_polling())
