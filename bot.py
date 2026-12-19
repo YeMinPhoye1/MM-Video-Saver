@@ -246,6 +246,7 @@ gemini_key_lock = threading.Lock()
 gemini_rr_index = 0
 gemini_key_cooldowns: dict[tuple[str, str], float] = {}
 gemini_key_last_errors: dict[str, str] = {}
+gemini_no_search_fps: set[str] = set()
 gemini_last_ok_model = ""
 gemini_force_warp = False
 broadcast_running = False
@@ -2164,10 +2165,10 @@ def get_gemini_key_kind(key: str | None = None) -> str:
 
 def _get_active_gemini_models() -> list[str]:
     default_models = [
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
         "gemini-3-flash-preview",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-2.0-flash",
     ]
     models: list[str] = []
     if GEMINI_MODEL:
@@ -2413,11 +2414,13 @@ def _call_gemini_generate_sync(
     if audio_b64:
         parts.append({"inlineData": {"mimeType": audio_mime_type, "data": audio_b64}})
 
-    def _build_payload(with_search: bool, use_thinking_cfg: bool = True) -> dict:
+    def _build_payload(with_search: bool, use_thinking_cfg: bool = True, model_name_cur: str = "") -> dict:
         gen_cfg: dict = {
-            "temperature": 0.1,
             "maxOutputTokens": max_tokens,
         }
+        # Sampling parameters (temperature) are deprecated starting with Gemini 3.6 Flash & 3.5 Flash-Lite
+        if not any(tag in model_name_cur for tag in ("3.8-", "3.7-", "3.6-", "3.5-flash-lite", "gemini-4")):
+            gen_cfg["temperature"] = 0.1
         if as_json and not with_search:
             gen_cfg["responseMimeType"] = "application/json"
         if use_thinking_cfg and thinking_budget is not None:
@@ -2456,8 +2459,6 @@ def _call_gemini_generate_sync(
             return True
         return False
 
-    search_modes = [True, False] if use_search else [False]
-
     # Model-first across all healthy keys: if Key #1 hits 429 on primary model, immediately rotate to Key #2..#N on the SAME primary model!
     for model_name in models:
         healthy_keys = [
@@ -2476,6 +2477,9 @@ def _call_gemini_generate_sync(
 
         for slot_num, api_key in healthy_keys:
             fp = _gemini_key_fp(api_key)
+            with gemini_key_lock:
+                skip_search_for_key = fp in gemini_no_search_fps
+            search_modes = [True, False] if (use_search and not skip_search_for_key) else [False]
             ep_list = ["AIStudio", "Vertex"] if api_key.startswith("AQ.") else ["AIStudio"]
 
             for ep_label in ep_list:
@@ -2484,10 +2488,12 @@ def _call_gemini_generate_sync(
 
                 url = _build_gemini_endpoint_url(ep_label, model_name, api_key)
                 key_quota_hit = False
+                skip_vertex_after_aistudio = False
+                search_failed_here = False
 
                 for with_search in search_modes:
                     use_think_cfg = thinking_budget is not None
-                    payload = _build_payload(with_search, use_thinking_cfg=use_think_cfg)
+                    payload = _build_payload(with_search, use_thinking_cfg=use_think_cfg, model_name_cur=model_name)
                     should_try_without_search = False
 
                     for pass_idx in range(3):
@@ -2497,6 +2503,9 @@ def _call_gemini_generate_sync(
                                 out_text = _extract_gemini_text_from_response(resp.json())
                                 if out_text:
                                     _clear_key_cooldown(api_key, model_name)
+                                    if search_failed_here and not with_search:
+                                        with gemini_key_lock:
+                                            gemini_no_search_fps.add(fp)
                                     suffix = ("+Search" if with_search else "") + ("+WARP" if via_warp else "")
                                     k_tag = f"#{slot_num} " if len(GEMINI_API_KEYS) > 1 else ""
                                     gemini_last_ok_model = f"{k_tag}{ep_label}:{model_name}{suffix}"
@@ -2509,19 +2518,27 @@ def _call_gemini_generate_sync(
                                 errors.append(f"[K#{slot_num}:{ep_label}:{model_name}] Empty candidate")
                                 break
 
-                            err_body = (resp.text or "").strip().replace("\n", " ")[:220]
+                            full_err_body = (resp.text or "").strip().replace("\n", " ")
+                            err_body = full_err_body[:220]
 
-                            if pass_idx == 0 and _is_gemini_region_error(resp.status_code, err_body) and _try_enable_warp():
+                            if pass_idx == 0 and _is_gemini_region_error(resp.status_code, full_err_body) and _try_enable_warp():
                                 continue
 
                             # Strip thinkingConfig if model/endpoint doesn't support it
-                            if use_think_cfg and resp.status_code == 400 and "thinking" in err_body.lower():
+                            if use_think_cfg and resp.status_code == 400 and "thinking" in full_err_body.lower():
                                 use_think_cfg = False
-                                payload = _build_payload(with_search, use_thinking_cfg=False)
+                                payload = _build_payload(with_search, use_thinking_cfg=False, model_name_cur=model_name)
                                 continue
 
+                            # Free Tier keys do NOT include Google Search Grounding (often returns 429/400/403).
+                            # Always retry WITHOUT search on the same key before marking the key as rate-limited!
+                            if with_search and resp.status_code in (400, 403, 429):
+                                search_failed_here = True
+                                should_try_without_search = True
+                                break
+
                             # Check invalid key or 429 quota -> cooldown this key immediately & rotate!
-                            cd_sec, is_dead = _parse_gemini_retry_cooldown(resp.status_code, err_body)
+                            cd_sec, is_dead = _parse_gemini_retry_cooldown(resp.status_code, full_err_body)
                             if is_dead:
                                 _set_key_cooldown(api_key, "*", cd_sec, f"Invalid key (HTTP {resp.status_code})")
                                 errors.append(f"[K#{slot_num}:{ep_label}:{model_name}] HTTP {resp.status_code}: {err_body}")
@@ -2529,26 +2546,19 @@ def _call_gemini_generate_sync(
                                 break
 
                             if resp.status_code == 429:
-                                # If google_search grounding specifically caused 429, try without search once; else cooldown key & rotate immediately!
-                                if with_search and any(k in err_body.lower() for k in ("google_search", "grounding", "search")):
-                                    should_try_without_search = True
-                                    break
                                 _set_key_cooldown(api_key, model_name, cd_sec or 75.0, f"429 Quota ({model_name})")
                                 errors.append(f"[K#{slot_num}:{ep_label}:{model_name}] HTTP 429: {err_body}")
                                 key_quota_hit = True
                                 break
 
-                            # If google_search tool isn't supported on this model/tier, retry same target without tool
-                            if with_search and resp.status_code in (400, 403):
-                                low_e = err_body.lower()
-                                if any(k in low_e for k in ("google_search", "search", "tool", "grounding", "not supported")):
-                                    should_try_without_search = True
-                                    break
-
                             errors.append(f"[K#{slot_num}:{ep_label}:{model_name}] HTTP {resp.status_code}: {err_body}")
 
+                            # If AIStudio accepted the AQ. key (e.g. returned 404 model not found), do not spam Vertex endpoint
+                            if ep_label == "AIStudio" and resp.status_code == 404:
+                                skip_vertex_after_aistudio = True
+
                             if ep_label == "Vertex" and resp.status_code == 403 and (
-                                "has not been used in project" in err_body.lower() or "it is disabled" in err_body.lower()
+                                "has not been used in project" in full_err_body.lower() or "it is disabled" in full_err_body.lower()
                             ):
                                 vertex_disabled_fps.add(fp)
                             break
@@ -2561,8 +2571,8 @@ def _call_gemini_generate_sync(
                     if key_quota_hit or not should_try_without_search:
                         break
 
-                if key_quota_hit:
-                    # Skip remaining endpoints for this same cooled key and rotate straight to next key!
+                if key_quota_hit or skip_vertex_after_aistudio:
+                    # Skip remaining endpoints for this key and move to next key/model!
                     break
 
     return None, " | ".join(errors[:3]) or "Gemini request failed"
@@ -8565,6 +8575,7 @@ async def handle_setgemini_cmd(message: Message):
         _sync_gemini_key_globals_locked()
         gemini_key_cooldowns.clear()
         gemini_key_last_errors.clear()
+        gemini_no_search_fps.clear()
         keys_snap = list(GEMINI_API_KEYS)
 
     gemini_last_ok_model = ""
@@ -8706,6 +8717,7 @@ async def handle_delgemini_cmd(message: Message):
         with gemini_key_lock:
             gemini_key_cooldowns.clear()
             gemini_key_last_errors.clear()
+            gemini_no_search_fps.clear()
             cnt = len(GEMINI_API_KEYS)
         await message.reply(f"✅ Key <b>{cnt} ခု</b> လုံးရဲ့ Cooldown ကို ရှင်းလင်းပြီး Ready ပြန်လုပ်လိုက်ပါပြီ!", parse_mode=ParseMode.HTML)
         return
@@ -8745,10 +8757,10 @@ async def handle_setmodel_cmd(message: Message):
 
     parts = (message.text or "").split(None, 1)
     if len(parts) < 2 or not parts[1].strip():
-        cur_m = GEMINI_MODEL or "Auto (gemini-3-flash-preview → 2.5-flash → 2.5-flash-lite)"
+        cur_m = GEMINI_MODEL or "Auto (gemini-3.8-flash → 3.6-flash → 3.5-flash-lite → 3-flash-preview)"
         await message.reply(
             f"🤖 <b>လက်ရှိ Gemini Model:</b> <code>{html.escape(cur_m)}</code>\n\n"
-            f"• Model ပြောင်းရန်: <code>/setmodel gemini-2.5-flash</code> (သို့ <code>gemini-3-flash-preview</code>)\n"
+            f"• Model ပြောင်းရန်: <code>/setmodel gemini-3.8-flash</code> (သို့ <code>gemini-3.5-flash-lite</code>)\n"
             f"• Auto ပြန်ထားရန်: <code>/setmodel auto</code>",
             parse_mode=ParseMode.HTML,
         )
@@ -8759,7 +8771,7 @@ async def handle_setmodel_cmd(message: Message):
         GEMINI_MODEL = ""
         await asyncio.to_thread(_update_env_file_sync, "GEMINI_MODEL", "")
         gemini_last_ok_model = ""
-        await message.reply("✅ Gemini Model ကို <b>Auto (Gemini 3 Flash → 2.5 Flash → 2.5 Flash-Lite)</b> ပြန်ထားလိုက်ပါပြီ!", parse_mode=ParseMode.HTML)
+        await message.reply("✅ Gemini Model ကို <b>Auto (3.8 Flash → 3.6 Flash → 3.5 Flash-Lite → 3 Flash Preview)</b> ပြန်ထားလိုက်ပါပြီ!", parse_mode=ParseMode.HTML)
     else:
         GEMINI_MODEL = val
         await asyncio.to_thread(_update_env_file_sync, "GEMINI_MODEL", val)
@@ -8820,7 +8832,7 @@ async def handle_aicheck_cmd(message: Message):
     def _test_ai_sync():
         t0 = time.time()
         parsed, dbg = _call_gemini_generate_sync(
-            'Use Google Search to identify the exact Myanmar song and singer for lyric "ငါကမင်းရဲ့ ဘဝမှာ အစားထိုး ခဏပါပဲ". '
+            'Identify the Myanmar song and singer for lyric "ငါကမင်းရဲ့ ဘဝမှာ အစားထိုး ခဏပါပဲ". '
             'Return ONLY JSON: {"found": true, "title": "...", "artist": "..."}',
             use_search=True,
             timeout=22,
