@@ -227,6 +227,7 @@ spotify_collections: dict[str, dict] = {}
 disabled_auto_groups: set[int] = set()
 recent_group_links: dict[tuple[int, str], float] = {}
 active_user_jobs: set[int] = set()
+webapp_user_jobs: dict[int, dict] = {}
 queued_job_ids: list[str] = []
 active_workers_count = 0
 direct_cdn_hits = 0
@@ -498,6 +499,102 @@ def extract_first_url(text: str) -> str | None:
     return m.group(0).rstrip(".,);!?'\"")
 
 
+def _strip_status_html(raw: str) -> str:
+    txt = re.sub(r"<[^>]+>", "", str(raw or ""))
+    txt = html.unescape(txt)
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    return (lines[0] if lines else "")[:140]
+
+
+def _webapp_job_get(user_id: int) -> dict | None:
+    now = time.time()
+    job = webapp_user_jobs.get(user_id)
+    if not job:
+        return None
+    if job.get("active"):
+        if (now - float(job.get("updated_at") or job.get("started_at") or 0)) > 300.0:
+            job["active"] = False
+            job["status"] = "error"
+            job["stage_text"] = "အချိန်ကြာလွန်း၍ ရပ်လိုက်ပါသည်"
+            job["finished_at"] = now
+            active_user_jobs.discard(user_id)
+        else:
+            return dict(job)
+    if (now - float(job.get("finished_at") or 0)) <= 15.0:
+        return dict(job)
+    return None
+
+
+def _webapp_job_is_busy(user_id: int) -> bool:
+    job = _webapp_job_get(user_id)
+    if job and job.get("active"):
+        return True
+    return user_id in active_user_jobs
+
+
+def _webapp_job_start(user_id: int, title: str, label: str, stage_text: str, msg_id: int = 0) -> dict:
+    now = time.time()
+    entry = {
+        "job_id": uuid.uuid4().hex[:8],
+        "active": True,
+        "status": "running",
+        "title": (clean_media_title(title) or title or "Media")[:90],
+        "label": (label or "Download")[:40],
+        "stage_text": _strip_status_html(stage_text) or "စတင်နေပါတယ်...",
+        "progress": 6,
+        "msg_id": int(msg_id or 0),
+        "started_at": now,
+        "updated_at": now,
+        "finished_at": 0.0,
+    }
+    webapp_user_jobs[user_id] = entry
+    return dict(entry)
+
+
+def _webapp_job_sync_text(chat_id: int, msg_id: int, raw_text: str):
+    job = webapp_user_jobs.get(chat_id)
+    if not job or not job.get("active"):
+        return
+    if job.get("msg_id") and msg_id and int(job["msg_id"]) != int(msg_id):
+        return
+    clean = _strip_status_html(raw_text)
+    if not clean:
+        return
+    job["stage_text"] = clean
+    job["updated_at"] = time.time()
+    m_pct = re.search(r"(\d{1,3})\s*%", clean)
+    if m_pct:
+        pct = max(0, min(100, int(m_pct.group(1))))
+        if "တင်နေ" in clean or "ပို့နေ" in clean:
+            job["status"] = "uploading"
+            job["progress"] = max(85, min(99, 85 + int(pct * 0.14)))
+        else:
+            job["status"] = "running"
+            job["progress"] = max(8, min(82, int(pct * 0.80)))
+    elif "တန်းစီ" in clean:
+        job["status"] = "queued"
+        job["progress"] = max(int(job.get("progress") or 5), 10)
+    elif "ပြင်ဆင်" in clean or "ခွဲထုတ်" in clean:
+        job["status"] = "running"
+        job["progress"] = max(int(job.get("progress") or 10), 84)
+    elif "တင်နေ" in clean or "ပို့နေ" in clean:
+        job["status"] = "uploading"
+        job["progress"] = max(int(job.get("progress") or 10), 92)
+
+
+def _webapp_job_finish(user_id: int, ok: bool, stage_text: str):
+    job = webapp_user_jobs.get(user_id)
+    if not job:
+        return
+    now = time.time()
+    job["active"] = False
+    job["status"] = "done" if ok else "error"
+    job["progress"] = 100 if ok else 0
+    job["stage_text"] = _strip_status_html(stage_text) or ("Chat ထဲသို့ ပို့ပြီးပါပြီ!" if ok else "မအောင်မြင်ပါ")
+    job["updated_at"] = now
+    job["finished_at"] = now
+
+
 async def safe_edit_text(
     text: str,
     chat_id: int,
@@ -506,6 +603,7 @@ async def safe_edit_text(
     disable_web_page_preview: bool = True,
     parse_mode: str | None = None,
 ):
+    _webapp_job_sync_text(chat_id, msg_id, text)
     try:
         await bot.edit_message_text(
             text=text,
@@ -1532,6 +1630,7 @@ async def try_send_cached_media(
 
         cache_hits += 1
         record_download_stat(user_id)
+        _webapp_job_finish(user_id, True, "Chat ထဲသို့ ချက်ချင်းပို့ပြီးပါပြီ!")
         maybe_show_gramads(chat_id, user_id)
         if firestore_db is not None:
             asyncio.create_task(asyncio.to_thread(_increment_cache_hit_firestore_sync, cache_key))
@@ -7461,6 +7560,7 @@ async def try_direct_cdn_send(
                 save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=(size_b or 0) / (1024 * 1024))
                 direct_cdn_hits += 1
                 record_download_stat(user_id)
+                _webapp_job_finish(user_id, True, "Chat ထဲသို့ ပို့ပြီးပါပြီ!")
                 maybe_show_gramads(chat_id, user_id)
                 try:
                     await bot.delete_message(chat_id, msg_id)
@@ -7501,6 +7601,7 @@ async def try_direct_cdn_send(
                     save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=(size_b or 0) / (1024 * 1024))
                     direct_cdn_hits += 1
                     record_download_stat(user_id)
+                    _webapp_job_finish(user_id, True, "Chat ထဲသို့ ပို့ပြီးပါပြီ!")
                     maybe_show_gramads(chat_id, user_id)
                     try:
                         await bot.delete_message(chat_id, msg_id)
@@ -7542,6 +7643,7 @@ async def try_direct_cdn_send(
             save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=(size_b or 0) / (1024 * 1024))
             direct_cdn_hits += 1
             record_download_stat(user_id)
+            _webapp_job_finish(user_id, True, "Chat ထဲသို့ ပို့ပြီးပါပြီ!")
             maybe_show_gramads(chat_id, user_id)
             try:
                 await bot.delete_message(chat_id, msg_id)
@@ -10414,6 +10516,9 @@ async def process_media_request(
     finally:
         if not handed_to_worker:
             active_user_jobs.discard(user_id)
+            cur_j = webapp_user_jobs.get(user_id)
+            if cur_j and cur_j.get("active"):
+                _webapp_job_finish(user_id, False, cur_j.get("stage_text") or "မအောင်မြင်ပါ")
 
 
 # ================= Photo Download စနစ် (Direct CDN First + Server Fallback) =================
@@ -11111,6 +11216,7 @@ async def download_worker(worker_id: int):
                     msg += f"\n\n⚠️ Warnings:\n{warn_block[:350]}"
 
                 await safe_edit_text(msg, chat_id, msg_id, disable_web_page_preview=True)
+                _webapp_job_finish(user_id, False, msg)
                 continue
 
             file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
@@ -11161,6 +11267,7 @@ async def download_worker(worker_id: int):
                         msg_id,
                         reply_markup=build_video_quality_menu(link_id) if mode == "video" else build_audio_quality_menu(link_id),
                     )
+                    _webapp_job_finish(user_id, False, f"ဖိုင်ဆိုဒ် {file_size_mb:.1f} MB ကျော်နေပါတယ်")
                     continue
             else:
                 await safe_edit_text(f"📤 ဖိုင်ပို့နေပါတယ် ({file_size_mb:.1f} MB)...", chat_id, msg_id)
@@ -11190,6 +11297,7 @@ async def download_worker(worker_id: int):
                 save_sent_message_cache(url, mode, quality, sent_msg, title, size_mb=file_size_mb, performer=uploader)
 
             record_download_stat(user_id)
+            _webapp_job_finish(user_id, True, "Chat ထဲသို့ ပို့ပြီးပါပြီ!")
             maybe_show_gramads(chat_id, user_id)
             try:
                 await bot.delete_message(chat_id, msg_id)
@@ -11220,6 +11328,9 @@ async def download_worker(worker_id: int):
         finally:
             cleanup_temp_files(file_prefix)
             active_user_jobs.discard(user_id)
+            cur_j = webapp_user_jobs.get(user_id)
+            if cur_j and cur_j.get("active"):
+                _webapp_job_finish(user_id, False, cur_j.get("stage_text") or "မအောင်မြင်ပါ")
             active_workers_count -= 1
             free_memory()
             download_queue.task_done()
@@ -11451,9 +11562,18 @@ async def _authenticate_webapp_request(request: web.Request, require_sub: bool =
     return proxy_user, None
 
 
+def _find_custom_logo_webm() -> str | None:
+    for p in ("webapp/logo.webm", "logo.webm", "webapp/download.webm", "download.webm"):
+        if os.path.exists(p) and os.path.getsize(p) > 512:
+            return p
+    return None
+
+
 async def handle_root(request: web.Request) -> web.Response:
-    for candidate in ("webapp/index.html", "index.html"):
-        if os.path.exists(candidate):
+    existing = [p for p in ("webapp/index.html", "index.html") if os.path.exists(p)]
+    if existing:
+        existing.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        for candidate in existing:
             try:
                 with open(candidate, "r", encoding="utf-8") as f:
                     body = f.read()
@@ -11461,11 +11581,18 @@ async def handle_root(request: web.Request) -> web.Response:
                     text=body,
                     content_type="text/html",
                     charset="utf-8",
-                    headers={"Cache-Control": "no-cache, max-age=0"},
+                    headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
                 )
             except Exception as e:
                 print(f"[WebApp Static Read Error]: {e}")
     return web.Response(text=f"MM Video Saver is running! ({webhook_status_msg})")
+
+
+async def handle_logo_webm(request: web.Request) -> web.Response:
+    p = _find_custom_logo_webm()
+    if not p:
+        return web.Response(status=404, text="Not found")
+    return web.FileResponse(p, headers={"Cache-Control": "public, max-age=3600"})
 
 
 async def handle_health(request: web.Request) -> web.Response:
@@ -11501,6 +11628,22 @@ async def handle_api_me(request: web.Request) -> web.Response:
             "channel_url": CHANNEL_URL,
             "channel_footer": LYRIC_CARD_CHANNEL_TEXT,
             "invite_link": invite_link,
+            "has_custom_logo": _find_custom_logo_webm() is not None,
+            "busy": _webapp_job_is_busy(user.id),
+            "job": _webapp_job_get(user.id),
+        }
+    )
+
+
+async def handle_api_status(request: web.Request) -> web.Response:
+    user, err = await _authenticate_webapp_request(request, require_sub=False)
+    if err:
+        return err
+    return web.json_response(
+        {
+            "ok": True,
+            "busy": _webapp_job_is_busy(user.id),
+            "job": _webapp_job_get(user.id),
         }
     )
 
@@ -11563,45 +11706,91 @@ async def handle_api_download(request: web.Request) -> web.Response:
             status=429,
         )
 
+    # Strict 1-at-a-time download lock inside Mini App (applies to ALL users so 1 finishes before next starts)
+    if _webapp_job_is_busy(user.id):
+        return web.json_response(
+            {
+                "ok": False,
+                "code": "BUSY",
+                "error": "လက်ရှိ ၁ ပုဒ် ဒေါင်းနေဆဲမို့ ပြီးအောင် ခဏစောင့်ပေးပါ",
+                "job": _webapp_job_get(user.id),
+            },
+            status=429,
+        )
+
     chat_id = user.id
-
-    # If Spotify track link sent directly from Mini App, resolve to YouTube first
-    target_url = raw_url
-    if is_spotify_url(raw_url):
-        sp = await asyncio.to_thread(_resolve_spotify_sync, raw_url)
-        yt_list = (sp or {}).get("yt_results") or []
-        if not yt_list:
-            return web.json_response({"ok": False, "error": "Spotify သီချင်းကို ရှာမတွေ့ပါ"}, status=404)
-        target_url = yt_list[0]["url"]
-        if not title_hint and sp.get("title"):
-            title_hint = f"{sp.get('artist', '')} - {sp['title']}".strip(" -")
-
-    link_id = store_user_link(target_url, title=title_hint or None)
-
-    if mode == "photo":
-        sm = await bot.send_message(chat_id, "⏳ App မှ ပို့လိုက်တဲ့ ပုံကို ဒေါင်းနေပါတယ်...")
-        asyncio.create_task(download_and_send_photos(chat_id, user.id, sm.message_id, target_url))
-        return web.json_response({"ok": True, "message": "ပုံကို Bot Chat ထဲသို့ ပို့နေပါပြီ"})
-
-    if mode == "lyrics":
-        sm = await bot.send_message(chat_id, "📜 သီချင်းစာသားကို ရှာဖွေထုတ်ယူနေပါတယ်...")
-        asyncio.create_task(handle_get_lyrics_by_url(chat_id, user.id, sm.message_id, target_url, link_id=link_id, title_hint=title_hint))
-        return web.json_response({"ok": True, "message": "သီချင်းစာသားကို Chat ထဲသို့ ပို့နေပါပြီ"})
-
-    if mode == "summary":
-        if not is_youtube_url(target_url):
-            return web.json_response({"ok": False, "error": "YouTube ဗီဒီယိုများသာ အနှစ်ချုပ်နိုင်ပါတယ်"}, status=400)
-        sm = await bot.send_message(chat_id, "🧠 YouTube ဗီဒီယိုကို မြန်မာလို အနှစ်ချုပ်နေပါတယ်...")
-        asyncio.create_task(handle_youtube_summary(chat_id, user.id, sm.message_id, target_url, link_id=link_id))
-        return web.json_response({"ok": True, "message": "အနှစ်ချုပ်ကို Chat ထဲသို့ ပို့နေပါပြီ"})
-
-    if user.id not in OWNER_IDS and user.id in active_user_jobs:
-        return web.json_response({"ok": False, "error": "အရင်ဖိုင် ဒေါင်းနေဆဲမို့ ခဏစောင့်ပေးပါ"}, status=429)
-
     active_user_jobs.add(user.id)
-    label = format_media_label(mode, quality)
+
     try:
+        # If Spotify track link sent directly from Mini App, resolve to YouTube first
+        target_url = raw_url
+        if is_spotify_url(raw_url):
+            sp = await asyncio.to_thread(_resolve_spotify_sync, raw_url)
+            yt_list = (sp or {}).get("yt_results") or []
+            if not yt_list:
+                active_user_jobs.discard(user.id)
+                return web.json_response({"ok": False, "error": "Spotify သီချင်းကို ရှာမတွေ့ပါ"}, status=404)
+            target_url = yt_list[0]["url"]
+            if not title_hint and sp.get("title"):
+                title_hint = f"{sp.get('artist', '')} - {sp['title']}".strip(" -")
+
+        link_id = store_user_link(target_url, title=title_hint or None)
+        disp_title = title_hint or _detect_platform_name(target_url)
+
+        if mode == "photo":
+            sm = await bot.send_message(chat_id, "⏳ App မှ ပို့လိုက်တဲ့ ပုံကို ဒေါင်းနေပါတယ်...")
+            job = _webapp_job_start(user.id, disp_title, "Photo", "ပုံကို ဒေါင်းနေပါတယ်...", msg_id=sm.message_id)
+
+            async def _run_photo_wrapped():
+                try:
+                    await download_and_send_photos(chat_id, user.id, sm.message_id, target_url)
+                    _webapp_job_finish(user.id, True, "ပုံကို Chat ထဲသို့ ပို့ပြီးပါပြီ!")
+                except Exception:
+                    _webapp_job_finish(user.id, False, "ပုံဒေါင်းရာတွင် အမှားဖြစ်သွားပါတယ်")
+                finally:
+                    active_user_jobs.discard(user.id)
+
+            asyncio.create_task(_run_photo_wrapped())
+            return web.json_response({"ok": True, "message": "ပုံကို Bot Chat ထဲသို့ ပို့နေပါပြီ", "job": job})
+
+        if mode == "lyrics":
+            sm = await bot.send_message(chat_id, "📜 သီချင်းစာသားကို ရှာဖွေထုတ်ယူနေပါတယ်...")
+            job = _webapp_job_start(user.id, disp_title, "Lyrics", "သီချင်းစာသား ထုတ်ယူနေပါတယ်...", msg_id=sm.message_id)
+
+            async def _run_lyrics_wrapped():
+                try:
+                    await handle_get_lyrics_by_url(chat_id, user.id, sm.message_id, target_url, link_id=link_id, title_hint=title_hint)
+                    _webapp_job_finish(user.id, True, "သီချင်းစာသား Chat ထဲသို့ ပို့ပြီးပါပြီ!")
+                except Exception:
+                    _webapp_job_finish(user.id, False, "သီချင်းစာသား ထုတ်မရပါ")
+                finally:
+                    active_user_jobs.discard(user.id)
+
+            asyncio.create_task(_run_lyrics_wrapped())
+            return web.json_response({"ok": True, "message": "သီချင်းစာသားကို Chat ထဲသို့ ပို့နေပါပြီ", "job": job})
+
+        if mode == "summary":
+            if not is_youtube_url(target_url):
+                active_user_jobs.discard(user.id)
+                return web.json_response({"ok": False, "error": "YouTube ဗီဒီယိုများသာ အနှစ်ချုပ်နိုင်ပါတယ်"}, status=400)
+            sm = await bot.send_message(chat_id, "🧠 YouTube ဗီဒီယိုကို မြန်မာလို အနှစ်ချုပ်နေပါတယ်...")
+            job = _webapp_job_start(user.id, disp_title, "Summary", "မြန်မာလို အနှစ်ချုပ်နေပါတယ်...", msg_id=sm.message_id)
+
+            async def _run_sum_wrapped():
+                try:
+                    await handle_youtube_summary(chat_id, user.id, sm.message_id, target_url, link_id=link_id)
+                    _webapp_job_finish(user.id, True, "အနှစ်ချုပ် Chat ထဲသို့ ပို့ပြီးပါပြီ!")
+                except Exception:
+                    _webapp_job_finish(user.id, False, "အနှစ်ချုပ်ရာတွင် အမှားဖြစ်သွားပါတယ်")
+                finally:
+                    active_user_jobs.discard(user.id)
+
+            asyncio.create_task(_run_sum_wrapped())
+            return web.json_response({"ok": True, "message": "အနှစ်ချုပ်ကို Chat ထဲသို့ ပို့နေပါပြီ", "job": job})
+
+        label = format_media_label(mode, quality)
         sm = await bot.send_message(chat_id, f"⏳ {label} ကို App မှတဆင့် စတင်ဒေါင်းနေပါတယ်...")
+        job = _webapp_job_start(user.id, disp_title, label, f"{label} စတင်ဒေါင်းနေပါတယ်...", msg_id=sm.message_id)
     except Exception:
         active_user_jobs.discard(user.id)
         return web.json_response({"ok": False, "error": "Bot Chat ကို /start အရင်နှိပ်ထားပေးပါ"}, status=400)
@@ -11609,7 +11798,7 @@ async def handle_api_download(request: web.Request) -> web.Response:
     asyncio.create_task(
         process_media_request(chat_id, user.id, user.username, sm.message_id, target_url, mode, quality, link_id)
     )
-    return web.json_response({"ok": True, "message": f"{label} ကို Bot Chat ထဲမှာ ဒေါင်းနေပါပြီ"})
+    return web.json_response({"ok": True, "message": f"{label} ကို စတင်ဒေါင်းနေပါပြီ", "job": job})
 
 
 async def handle_api_search(request: web.Request) -> web.Response:
@@ -11730,7 +11919,9 @@ def register_webapp_routes(app: web.Application):
     app.router.add_get("/", handle_root)
     app.router.add_get("/app", handle_root)
     app.router.add_get("/health", handle_health)
+    app.router.add_get("/logo.webm", handle_logo_webm)
     app.router.add_post("/api/me", handle_api_me)
+    app.router.add_post("/api/status", handle_api_status)
     app.router.add_post("/api/inspect", handle_api_inspect)
     app.router.add_post("/api/download", handle_api_download)
     app.router.add_post("/api/search", handle_api_search)
