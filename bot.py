@@ -4022,6 +4022,7 @@ def _fetch_youtube_info_and_lyrics_sync(url: str) -> tuple[dict | None, str | No
             }
             if js_rt:
                 opts["js_runtimes"] = js_rt
+                opts["remote_components"] = {"ejs:github"}
             if proxy:
                 opts["proxy"] = proxy
             else:
@@ -4426,8 +4427,10 @@ def _extract_lyrics_from_video_frames_sync(
         yt_proxy, _ = get_youtube_proxy(auto_start=True)
         cookie_lines, _ = load_cookie_lines()
         if cookie_lines:
-            strategies.append(("tv+ck", True, ["tv"], yt_proxy))
-        strategies.append(("avr", False, ["android_vr"], yt_proxy))
+            strategies.append(("def+ck", True, None, yt_proxy))
+        strategies.append(("def", False, None, yt_proxy))
+        if cookie_lines and yt_proxy:
+            strategies.append(("dir+ck", True, None, None))
     else:
         strategies.append(("direct", False, None, None))
 
@@ -4460,6 +4463,7 @@ def _extract_lyrics_from_video_frames_sync(
             }
             if js_rt:
                 opts["js_runtimes"] = js_rt
+                opts["remote_components"] = {"ejs:github"}
             if ck_path:
                 opts["cookiefile"] = ck_path
             if active_proxy:
@@ -4627,8 +4631,10 @@ def _download_audio_for_transcription_sync(url: str, file_prefix: str) -> str | 
         yt_proxy, _ = get_youtube_proxy(auto_start=True)
         cookie_lines, _ = load_cookie_lines()
         if cookie_lines:
-            strategies.append(("tv+ck", True, ["tv"], yt_proxy))
-        strategies.append(("avr", False, ["android_vr"], yt_proxy))
+            strategies.append(("def+ck", True, None, yt_proxy))
+        strategies.append(("def", False, None, yt_proxy))
+        if cookie_lines and yt_proxy:
+            strategies.append(("dir+ck", True, None, None))
     else:
         strategies.append(("direct", False, None, None))
 
@@ -4654,6 +4660,7 @@ def _download_audio_for_transcription_sync(url: str, file_prefix: str) -> str | 
             }
             if js_rt:
                 opts["js_runtimes"] = js_rt
+                opts["remote_components"] = {"ejs:github"}
             if ck_path:
                 opts["cookiefile"] = ck_path
             if active_proxy:
@@ -5742,6 +5749,7 @@ def _fetch_youtube_transcript_for_summary_sync(url: str) -> dict | None:
             }
             if js_rt:
                 opts["js_runtimes"] = js_rt
+                opts["remote_components"] = {"ejs:github"}
             if proxy:
                 opts["proxy"] = proxy
             else:
@@ -8957,13 +8965,15 @@ async def yt_diagnostic(message: Message):
 
         diag_attempts = []
         if cookie_path:
-            diag_attempts.append(("tv+cookies", True, ["tv"]))
-        diag_attempts.append(("android_vr", False, ["android_vr"]))
+            diag_attempts.append(("default+cookies", True, None, yt_proxy))
+        diag_attempts.append(("default", False, None, yt_proxy))
         if cookie_path:
-            diag_attempts.append(("web+cookies", True, ["web"]))
+            diag_attempts.append(("mweb+cookies", True, ["mweb", "tv_samsung"], yt_proxy))
+        if cookie_path and yt_proxy:
+            diag_attempts.append(("direct+cookies", True, None, None))
 
         try:
-            for d_label, use_ck, d_clients in diag_attempts:
+            for d_label, use_ck, d_clients, d_proxy in diag_attempts:
                 try:
                     opts = {
                         "quiet": True,
@@ -8971,20 +8981,29 @@ async def yt_diagnostic(message: Message):
                         "logger": logger,
                         "skip_download": True,
                         "socket_timeout": 15,
-                        "extractor_args": {"youtube": {"player_client": d_clients}},
                     }
+                    if d_clients:
+                        opts["extractor_args"] = {"youtube": {"player_client": d_clients}}
                     if js_rt:
                         opts["js_runtimes"] = js_rt
+                        opts["remote_components"] = {"ejs:github"}
                     if use_ck and cookie_path:
                         opts["cookiefile"] = cookie_path
-                    if yt_proxy:
-                        opts["proxy"] = yt_proxy
+                    if d_proxy:
+                        opts["proxy"] = d_proxy
                     else:
                         opts["source_address"] = "0.0.0.0"
 
                     with yt_dlp.YoutubeDL(opts) as ydl:
                         info = ydl.extract_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ", download=False)
-                        ydl_result = f"✅ OK [{d_label}] ({info.get('title', 'Video')[:40]})"
+                        fmts = [
+                            f for f in (info.get("formats") or [])
+                            if (f.get("vcodec") not in (None, "none") or f.get("acodec") not in (None, "none"))
+                            and f.get("url")
+                        ]
+                        if not fmts:
+                            raise RuntimeError("No playable video/audio formats (SABR/images only)")
+                        ydl_result = f"✅ OK [{d_label}] ({len(fmts)} formats • {info.get('title', 'Video')[:30]})"
                         break
                 except Exception as e:
                     ydl_result = f"❌ [{d_label}] {str(e).splitlines()[0][:140]}"
@@ -10685,6 +10704,7 @@ def build_ydl_opts(
     js_rt = get_yt_js_runtimes()
     if js_rt:
         opts["js_runtimes"] = js_rt
+        opts["remote_components"] = {"ejs:github"}
 
     if mode == "mp3":
         if quality == "m4a" or not has_ffmpeg:
@@ -10754,10 +10774,16 @@ def _run_ytdlp_download_sync(
         yt_proxy, yt_proxy_label = get_youtube_proxy(auto_start=True)
         cookie_lines, _ = load_cookie_lines()
         if cookie_lines:
-            strategies.append(("yt:tv+cookies", True, ["tv"], yt_proxy))
-        strategies.append(("yt:android_vr", False, ["android_vr"], yt_proxy))
-        if cookie_lines:
-            strategies.append(("yt:web+cookies", True, ["web"], yt_proxy))
+            strategies.append(("yt:default+cookies", True, None, yt_proxy))
+            strategies.append(("yt:default", False, None, yt_proxy))
+            strategies.append(("yt:mweb+cookies", True, ["mweb", "tv_samsung"], yt_proxy))
+            if yt_proxy:
+                strategies.append(("yt:direct+cookies", True, None, None))
+        else:
+            strategies.append(("yt:default", False, None, yt_proxy))
+            strategies.append(("yt:android_vr", False, ["android_vr"], yt_proxy))
+            if yt_proxy:
+                strategies.append(("yt:direct", False, None, None))
     else:
         strategies.append(("direct", False, None, None))
 
